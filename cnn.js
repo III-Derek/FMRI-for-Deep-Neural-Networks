@@ -277,70 +277,7 @@ function compileCNN(weights, plan) {
     check(p && Number.isInteger(p.index), "Invalid input layer.");
     const [C, H, W] = p.dims;
     let l;
-    if (op === "dense" || op === "conv2d") {
-      const weight = get(s.key + ".weight"),
-        bias = get(s.key + ".bias", true)?.data;
-      const [O, I, R, S] = weight.shape;
-      check(!bias || bias.length === O, "Bias mismatch for " + s.key);
-      if (op === "dense") {
-        check(
-          weight.shape.length === 2 && I === p.nodes.length,
-          s.key +
-            " expects " +
-            I +
-            " features, but the preceding layer produces " +
-            p.nodes.length +
-            ". Check image size, pooling and padding.",
-        );
-        l = col([O], op, s);
-        connections += O * I;
-      } else {
-        check(
-          p.dims.length === 3 && weight.shape.length === 4 && I === C,
-          "Channel mismatch at " +
-            s.key +
-            ". Grouped convolutions are unsupported.",
-        );
-        l = spatial(O, [R, S]);
-      }
-      l.weight = weight.data;
-      l.bias = bias;
-      if (s.bn) {
-        const k = s.bn + ".",
-          mean = get(k + "running_mean").data,
-          variance = get(k + "running_var").data;
-        const gamma = get(k + "weight").data,
-          beta = get(k + "bias").data;
-        check(
-          [mean, variance, gamma, beta].every((v) => v.length === O) &&
-            variance.every((x) => x >= 0),
-          "Batch normalization shape mismatch.",
-        );
-        used.add(k + "num_batches_tracked");
-        const eps = s.eps ?? 1e-5;
-        check(finite(eps) && eps > 0, "Invalid batch normalization epsilon.");
-        l.bn = Array.from(gamma, (g, i) => {
-          const gain = g / Math.sqrt(variance[i] + eps);
-          return [gain, beta[i] - mean[i] * gain];
-        });
-      }
-    } else if (op === "add") {
-      const q = graph[s.from];
-      check(
-        q && q !== p && q.dims.join() === p.dims.join(),
-        "Residual shapes do not match.",
-      );
-      l = col(p.dims, op, s);
-      l.parents.push(q.index);
-      connections += 2 * p.nodes.length;
-    } else {
-      check(
-        p.dims.length === 3 &&
-          ["maxpool2d", "avgpool2d", "globalavg"].includes(op),
-        "Unsupported operation " + op,
-      );
-      l = spatial(C, op === "globalavg" ? [H, W] : pair(s.kernel));
-    }
+    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,connect:n=>connections+=n});
     function spatial(O, [R, S]) {
       const [sy, sx] = pair(s.stride ?? (op === "conv2d" ? 1 : [R, S])),
         [dy, dx] = pair(s.dilation ?? 1),
@@ -395,26 +332,122 @@ function compileCNN(weights, plan) {
 
 // Execute in a worker. A single output channel is accumulated one filter coefficient at a time.
 function inferCNN(graph, values) {
-  const results = [Float32Array.from(values)];
-  for (let i = 1; i < graph.length; i++) {
-    const l = graph[i],
-      p = graph[l.parents[0]],
+  return executeTensorGraph(graph, Float32Array.from(values), (l, results) => {
+    const p = graph[l.parents[0]],
       a = results[p.index],
       b = results[l.parents[1]];
     const [O, h = 1, w = 1] = l.dims,
       [C, H, W] = p.dims;
     const out = new Float32Array(l.nodes.length);
     const { sy, sx, dy, dx, px, py, R, S, op, weight } = l;
-    if (op === "dense") {
+    getOperation(op).forwardTensor({l,p,a,b,out});
+    const fn = acts[l.activation];
+    for (let j = 0; j < out.length; j++) {
+      const bn = l.bn?.[Math.floor(j / (h * w))];
+      out[j] = fn(bn ? out[j] * bn[0] + bn[1] : out[j]);
+      check(finite(out[j]), "Non-finite output at " + l.key);
+    }
+    if (l.activation === "softmax") {
+      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);
+      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);
+      for (let j = 0; j < out.length; j++)
+        out[j] = Math.exp(out[j] - peak) / sum;
+    }
+    return out;
+  });
+}
+
+function compileWeighted(ctx, dense) {
+ const {s,p,op,get,col,spatial}=ctx; const [C]=p.dims; let l;
+       const weight = get(s.key + ".weight"),
+        bias = get(s.key + ".bias", true)?.data;
+      const [O, I, R, S] = weight.shape;
+      check(!bias || bias.length === O, "Bias mismatch for " + s.key);
+      if (dense) {
+        check(
+          weight.shape.length === 2 && I === p.nodes.length,
+          s.key +
+            " expects " +
+            I +
+            " features, but the preceding layer produces " +
+            p.nodes.length +
+            ". Check image size, pooling and padding.",
+        );
+        l = col([O], op, s);
+        ctx.connect(O * I);
+      } else {
+        check(
+          p.dims.length === 3 && weight.shape.length === 4 && I === C,
+          "Channel mismatch at " +
+            s.key +
+            ". Grouped convolutions are unsupported.",
+        );
+        l = spatial(O, [R, S]);
+      }
+      l.weight = weight.data;
+      l.bias = bias;
+      if (s.bn) {
+        const k = s.bn + ".",
+          mean = get(k + "running_mean").data,
+          variance = get(k + "running_var").data;
+        const gamma = get(k + "weight").data,
+          beta = get(k + "bias").data;
+        check(
+          [mean, variance, gamma, beta].every((v) => v.length === O) &&
+            variance.every((x) => x >= 0),
+          "Batch normalization shape mismatch.",
+        );
+        used.add(k + "num_batches_tracked");
+        const eps = s.eps ?? 1e-5;
+        check(finite(eps) && eps > 0, "Invalid batch normalization epsilon.");
+        l.bn = Array.from(gamma, (g, i) => {
+          const gain = g / Math.sqrt(variance[i] + eps);
+          return [gain, beta[i] - mean[i] * gain];
+        });
+      }
+
+ return l;
+}
+function compileAddTensor(ctx) {
+ const {s,p,op,graph,col}=ctx; let l;
+       const q = graph[s.from];
+      check(
+        q && q !== p && q.dims.join() === p.dims.join(),
+        "Residual shapes do not match.",
+      );
+      l = col(p.dims, op, s);
+      l.parents.push(q.index);
+      ctx.connect(2 * p.nodes.length);
+
+ return l;
+}
+function compilePoolTensor(ctx, global) {
+ const {s,p,op,spatial,pair}=ctx; const [C,H,W]=p.dims;
+       check(
+        p.dims.length === 3 &&
+          ["maxpool2d", "avgpool2d", "globalavg"].includes(op),
+        "Unsupported operation " + op,
+      );
+      return spatial(C, global ? [H,W] : pair(s.kernel));
+
+}
+function denseTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;
+
       for (let o = 0; o < O; o++) {
         let sum = l.bias?.[o] ?? 0;
         for (let j = 0, k = o * a.length; j < a.length; j++)
           sum += a[j] * weight[k + j];
         out[o] = sum;
       }
-    } else if (op === "add") {
+
+}
+function addTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;
+
       for (let j = 0; j < a.length; j++) out[j] = a[j] + b[j];
-    } else if (op === "conv2d") {
+
+}
+function convTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;
+
       const acc = new Float64Array(h * w);
       for (let o = 0; o < O; o++) {
         acc.fill(l.bias?.[o] ?? 0);
@@ -436,8 +469,11 @@ function inferCNN(graph, values) {
             }
         out.set(acc, o * h * w);
       }
-    } else {
-      const max = op === "maxpool2d";
+
+}
+function poolTensor(ctx, max) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;
+
+      
       for (let c = 0; c < C; c++)
         for (let y = 0; y < h; y++)
           for (let x = 0; x < w; x++) {
@@ -452,20 +488,15 @@ function inferCNN(graph, values) {
               }
             out[(c * h + y) * w + x] = max ? v : v / (R * S);
           }
-    }
-    const fn = acts[l.activation];
-    for (let j = 0; j < out.length; j++) {
-      const bn = l.bn?.[Math.floor(j / (h * w))];
-      out[j] = fn(bn ? out[j] * bn[0] + bn[1] : out[j]);
-      check(finite(out[j]), "Non-finite output at " + l.key);
-    }
-    if (l.activation === "softmax") {
-      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);
-      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);
-      for (let j = 0; j < out.length; j++)
-        out[j] = Math.exp(out[j] - peak) / sum;
-    }
-    results.push(out);
-  }
-  return results;
+
 }
+function attachTensorOperation(name, compileTensor, forwardTensor) {
+ const existing=operationRegistry.get(name);
+ operationRegistry.set(name,Object.freeze({...existing,compileTensor,forwardTensor}));
+}
+attachTensorOperation("dense",c=>compileWeighted(c,true),denseTensor);
+attachTensorOperation("add",compileAddTensor,addTensor);
+attachTensorOperation("conv2d",c=>compileWeighted(c,false),convTensor);
+attachTensorOperation("avgpool2d",c=>compilePoolTensor(c,false),c=>poolTensor(c,false));
+attachTensorOperation("maxpool2d",c=>compilePoolTensor(c,false),c=>poolTensor(c,true));
+attachTensorOperation("globalavg",c=>compilePoolTensor(c,true),c=>poolTensor(c,false));

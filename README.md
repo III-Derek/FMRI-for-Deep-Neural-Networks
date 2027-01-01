@@ -126,3 +126,6 @@ python build.py
 ## Scalar operation registry
 
 Register new scalar graph operations with `registerOperation(name, {build, reduce})`. Built-in dense, add, convolution and pooling use this contract; existing graph and renderer interfaces are unchanged. Large CNN tensor execution and activation/rendering modularization are separate future work.
+
+### Shared tensor execution
+Both graph formats use `executeTensorGraph` and shaped contiguous tensor values. CNN compilation and numerical kernels dispatch through the shared operation registry. Scalar edge reducers remain as a compatibility backend (double precision); CNN kernels retain Float32 output and optimized accumulation. Rendering and import interfaces are unchanged.

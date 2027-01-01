@@ -218,14 +218,26 @@ function build(spec) {
   );
   return { spec, graph, edges, count, inputSize };
 }
+// Shared tensor trace: contiguous data with explicit shape, preserving backend precision.
+function tensorValue(shape,data) {
+ check(sizeOf(shape)===data.length,"Tensor shape mismatch");
+ return {shape,data};
+}
+function executeTensorGraph(graph,input,step) {
+ const trace=[tensorValue(graph[0].dims,input)];
+ for(let i=1;i<graph.length;i++) {
+   const layer=graph[i];
+   trace.push(tensorValue(layer.dims,step(layer,trace.map(t=>t.data))));
+ }
+ return trace.map(t=>t.data);
+}
 function forward(net, inputs) {
   check(
     tensor(inputs, [net.inputSize]),
     "Expected " + net.inputSize + " finite numbers.",
   );
   // Stage the trace first so a bad input cannot corrupt an earlier run.
-  const values = [];
-  for (const layer of net.graph) {
+  const values = executeTensorGraph(net.graph, inputs.slice(), (layer, values) => {
     const act = layer.activation;
     const operation = layer.index ? getOperation(layer.op) : null;
     const out = layer.nodes.map((v) => {
@@ -239,8 +251,8 @@ function forward(net, inputs) {
       const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);
       out.forEach((x, i) => (out[i] = Math.exp(x - peak) / sum));
     }
-    values.push(out);
-  }
+    return out;
+  });
   net.graph.forEach((layer, i) => {
     layer.peak = values[i].reduce((a, b) => Math.max(a, Math.abs(b)), 0);
     layer.nodes.forEach((v) => (v.value = values[i][v.j]));
