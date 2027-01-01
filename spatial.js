@@ -175,13 +175,8 @@ function atlas(l, on) {
   for (let j = 0; j < l.nodes.length; j++) {
     const [x, y] = gridAt(l, j),
       pos = (y * c.width + x) * 4;
-    const t =
-      on && l.peak ? Math.min(4, (4 * Math.abs(l.values[j])) / l.peak) : 0;
-    const i = Math.min(3, Math.floor(t));
-    for (let k = 0; k < 3; k++)
-      data[pos + k] = on
-        ? stops[i][k] + (stops[i + 1][k] - stops[i][k]) * (t - i)
-        : 241;
+    const rgb = on ? activationRGB(signedLevel(l.values[j], net.peak)) : [241,241,241];
+    for (let k = 0; k < 3; k++) data[pos+k] = rgb[k];
     data[pos + 3] = 255;
   }
   g.putImageData(pixels, 0, 0);
@@ -261,13 +256,13 @@ function drawCNN() {
           const j = indexAt(l, x, y);
           if (j < 0) continue;
           const v = point(l, j),
-            level = l.peak ? Math.abs(v.value) / l.peak : 0;
+            signed = signedLevel(v.value, net.peak), level = Math.abs(signed);
           disc(
             v.x,
             v.y,
             v.r,
-            done ? blue(level) : "white",
-            done ? blue(0.42 + 0.58 * level) : "#94b1cd",
+            done ? activationColor(signed) : "white",
+            done ? activationColor(signed) : "#94b1cd",
             Math.min(v.r * 0.09, 1.4 / scale),
           );
           if (v.r * scale > 14 && done) {
@@ -314,7 +309,7 @@ function drawCNN() {
       focus.y,
       Math.max(focus.r, 3 / scale),
       progress >= focus.layer.index && net.ready
-        ? blue(Math.abs(focus.value) / (focus.layer.peak || 1))
+        ? activationColor(signedLevel(focus.value, net.peak))
         : "white",
       "#103ea8",
       2 / scale,

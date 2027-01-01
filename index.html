@@ -303,11 +303,7 @@
         height: 9px;
         background: linear-gradient(
           90deg,
-          #d7efff,
-          #8bcbff,
-          #439afa,
-          #1763e9,
-          #07349f
+          #07349f, #1763e9, #439afa, #a5cfff, #f4f4f4, #ffb5ae, #f66b60, #dc302f, #a50f15
         );
         border-radius: 10px;
       }
@@ -902,11 +898,11 @@
         </form>
         <div
           class="legend"
-          title="Absolute activation divided by the largest absolute value in this layer. White neurons have not fired yet."
+          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending."
         >
-          <strong>Activation strength</strong><small>Low</small>
+          <strong>Activation</strong><small>Negative</small>
           <div class="ramp"></div>
-          <small>High</small>
+          <small>Positive</small>
         </div>
       </div>
       <div id="bottom">
@@ -2352,13 +2348,8 @@ function atlas(l, on) {
   for (let j = 0; j < l.nodes.length; j++) {
     const [x, y] = gridAt(l, j),
       pos = (y * c.width + x) * 4;
-    const t =
-      on && l.peak ? Math.min(4, (4 * Math.abs(l.values[j])) / l.peak) : 0;
-    const i = Math.min(3, Math.floor(t));
-    for (let k = 0; k < 3; k++)
-      data[pos + k] = on
-        ? stops[i][k] + (stops[i + 1][k] - stops[i][k]) * (t - i)
-        : 241;
+    const rgb = on ? activationRGB(signedLevel(l.values[j], net.peak)) : [241,241,241];
+    for (let k = 0; k < 3; k++) data[pos+k] = rgb[k];
     data[pos + 3] = 255;
   }
   g.putImageData(pixels, 0, 0);
@@ -2438,13 +2429,13 @@ function drawCNN() {
           const j = indexAt(l, x, y);
           if (j < 0) continue;
           const v = point(l, j),
-            level = l.peak ? Math.abs(v.value) / l.peak : 0;
+            signed = signedLevel(v.value, net.peak), level = Math.abs(signed);
           disc(
             v.x,
             v.y,
             v.r,
-            done ? blue(level) : "white",
-            done ? blue(0.42 + 0.58 * level) : "#94b1cd",
+            done ? activationColor(signed) : "white",
+            done ? activationColor(signed) : "#94b1cd",
             Math.min(v.r * 0.09, 1.4 / scale),
           );
           if (v.r * scale > 14 && done) {
@@ -2491,7 +2482,7 @@ function drawCNN() {
       focus.y,
       Math.max(focus.r, 3 / scale),
       progress >= focus.layer.index && net.ready
-        ? blue(Math.abs(focus.value) / (focus.layer.peak || 1))
+        ? activationColor(signedLevel(focus.value, net.peak))
         : "white",
       "#103ea8",
       2 / scale,
@@ -2716,20 +2707,18 @@ function zoom(f, x = bounds.x, y = bounds.y) {
 $("plus").onclick = () => zoom(1.3);
 $("minus").onclick = () => zoom(1 / 1.3);
 $("percent").onclick = $("fit").onclick = fit;
-const stops = [
-  [215, 239, 255],
-  [139, 203, 255],
-  [67, 154, 250],
-  [23, 99, 233],
-  [7, 52, 159],
-];
-function blue(t, a = 1) {
-  const q = clamp(t, 0, 1) * 4,
-    i = Math.min(3, Math.floor(q)),
-    rgb = stops[i].map((v, k) =>
-      Math.round(v + (stops[i + 1][k] - v) * (q - i)),
-    );
-  return "rgba(" + rgb.join(",") + "," + a + ")";
+const negativeStops = [[244,244,244],[165,207,255],[67,154,250],[23,99,233],[7,52,159]];
+const positiveStops = [[244,244,244],[255,181,174],[246,107,96],[220,48,47],[165,15,21]];
+function signedLevel(value, peak) {
+  return peak > 0 ? Math.max(-1, Math.min(1, value / peak)) : 0;
+}
+function activationRGB(t) {
+  const stops = t < 0 ? negativeStops : positiveStops;
+  const q = Math.min(1, Math.abs(t)) * 4, i = Math.min(3, Math.floor(q));
+  return stops[i].map((v,k)=>Math.round(v+(stops[i+1][k]-v)*(q-i)));
+}
+function activationColor(t, a=1) {
+  return "rgba("+activationRGB(t).join(",")+","+a+")";
 }
 function textAt(str, x, y, size, color, bold = 500) {
   ctx.fillStyle = color;
@@ -2876,22 +2865,22 @@ function draw() {
           sy = y * scale + cy,
           sr = r * scale;
         if (sx + sr < 0 || sx - sr > W || sy + sr < 0 || sy - sr > H) continue;
-        const value = l.peak ? Math.abs(n.value) / l.peak : 0;
+        const signed = signedLevel(n.value, net.peak), value = Math.abs(signed);
         const hot = n === focus;
         if (focus && !hot && !adjacent.has(n)) ctx.globalAlpha = 0.38;
         if (hot || adjacent.has(n))
           disc(x, y, r + 4 / scale, "#ecf6ff", "#237af1", 1.5 / scale);
         if (done && sr > 11) {
-          ctx.shadowColor = "rgba(23,102,225," + (0.07 + 0.22 * value) + ")";
+          ctx.shadowColor = activationColor(signed, 0.07 + 0.22 * value);
           ctx.shadowBlur = active ? 16 : 9;
-          if (active && playing) disc(x, y, r + 5 / scale, "#307dff21");
+          if (active && playing) disc(x, y, r + 5 / scale, activationColor(signed, 0.13));
         }
         disc(
           x,
           y,
           r,
-          done ? blue(value) : "#fff",
-          done ? blue(0.35 + 0.65 * value) : "#90a6c0",
+          done ? activationColor(signed) : "#fff",
+          done ? activationColor(signed) : "#90a6c0",
           Math.min(1.8 / scale, r * 0.12),
         );
         ctx.shadowBlur = 0;
@@ -3735,6 +3724,7 @@ function runCNN(values) {
     inputs = values.slice();
     selected = hover = null;
     progress = 0;
+    net.peak = net.graph.reduce((m,l)=>Math.max(m,l.peak),0);
     net.ready = true;
     $("inspect").dataset.key = "";
     $("notice").hidden = true;

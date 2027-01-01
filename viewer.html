@@ -303,11 +303,7 @@
         height: 9px;
         background: linear-gradient(
           90deg,
-          #d7efff,
-          #8bcbff,
-          #439afa,
-          #1763e9,
-          #07349f
+          #07349f, #1763e9, #439afa, #a5cfff, #f4f4f4, #ffb5ae, #f66b60, #dc302f, #a50f15
         );
         border-radius: 10px;
       }
@@ -902,11 +898,11 @@
         </form>
         <div
           class="legend"
-          title="Absolute activation divided by the largest absolute value in this layer. White neurons have not fired yet."
+          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending."
         >
-          <strong>Activation strength</strong><small>Low</small>
+          <strong>Activation</strong><small>Negative</small>
           <div class="ramp"></div>
-          <small>High</small>
+          <small>Positive</small>
         </div>
       </div>
       <div id="bottom">

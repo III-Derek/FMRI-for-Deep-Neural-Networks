@@ -295,6 +295,7 @@ function runCNN(values) {
     inputs = values.slice();
     selected = hover = null;
     progress = 0;
+    net.peak = net.graph.reduce((m,l)=>Math.max(m,l.peak),0);
     net.ready = true;
     $("inspect").dataset.key = "";
     $("notice").hidden = true;

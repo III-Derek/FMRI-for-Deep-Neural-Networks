@@ -179,20 +179,18 @@ function zoom(f, x = bounds.x, y = bounds.y) {
 $("plus").onclick = () => zoom(1.3);
 $("minus").onclick = () => zoom(1 / 1.3);
 $("percent").onclick = $("fit").onclick = fit;
-const stops = [
-  [215, 239, 255],
-  [139, 203, 255],
-  [67, 154, 250],
-  [23, 99, 233],
-  [7, 52, 159],
-];
-function blue(t, a = 1) {
-  const q = clamp(t, 0, 1) * 4,
-    i = Math.min(3, Math.floor(q)),
-    rgb = stops[i].map((v, k) =>
-      Math.round(v + (stops[i + 1][k] - v) * (q - i)),
-    );
-  return "rgba(" + rgb.join(",") + "," + a + ")";
+const negativeStops = [[244,244,244],[165,207,255],[67,154,250],[23,99,233],[7,52,159]];
+const positiveStops = [[244,244,244],[255,181,174],[246,107,96],[220,48,47],[165,15,21]];
+function signedLevel(value, peak) {
+  return peak > 0 ? Math.max(-1, Math.min(1, value / peak)) : 0;
+}
+function activationRGB(t) {
+  const stops = t < 0 ? negativeStops : positiveStops;
+  const q = Math.min(1, Math.abs(t)) * 4, i = Math.min(3, Math.floor(q));
+  return stops[i].map((v,k)=>Math.round(v+(stops[i+1][k]-v)*(q-i)));
+}
+function activationColor(t, a=1) {
+  return "rgba("+activationRGB(t).join(",")+","+a+")";
 }
 function textAt(str, x, y, size, color, bold = 500) {
   ctx.fillStyle = color;
@@ -339,22 +337,22 @@ function draw() {
           sy = y * scale + cy,
           sr = r * scale;
         if (sx + sr < 0 || sx - sr > W || sy + sr < 0 || sy - sr > H) continue;
-        const value = l.peak ? Math.abs(n.value) / l.peak : 0;
+        const signed = signedLevel(n.value, net.peak), value = Math.abs(signed);
         const hot = n === focus;
         if (focus && !hot && !adjacent.has(n)) ctx.globalAlpha = 0.38;
         if (hot || adjacent.has(n))
           disc(x, y, r + 4 / scale, "#ecf6ff", "#237af1", 1.5 / scale);
         if (done && sr > 11) {
-          ctx.shadowColor = "rgba(23,102,225," + (0.07 + 0.22 * value) + ")";
+          ctx.shadowColor = activationColor(signed, 0.07 + 0.22 * value);
           ctx.shadowBlur = active ? 16 : 9;
-          if (active && playing) disc(x, y, r + 5 / scale, "#307dff21");
+          if (active && playing) disc(x, y, r + 5 / scale, activationColor(signed, 0.13));
         }
         disc(
           x,
           y,
           r,
-          done ? blue(value) : "#fff",
-          done ? blue(0.35 + 0.65 * value) : "#90a6c0",
+          done ? activationColor(signed) : "#fff",
+          done ? activationColor(signed) : "#90a6c0",
           Math.min(1.8 / scale, r * 0.12),
         );
         ctx.shadowBlur = 0;
