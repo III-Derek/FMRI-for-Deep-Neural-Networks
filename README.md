@@ -2,7 +2,7 @@
 
 Follow one input through a neural network, one neuron at a time. Each circle represents a scalar activation. The arrows follow the connections used by the forward pass.
 
-**[Open the viewer in your browser](https://iii-derek.github.io/fmri-viewer/)**. The page includes three trained models. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
+**[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
 
 ## Try it
 
