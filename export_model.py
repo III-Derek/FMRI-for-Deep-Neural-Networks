@@ -13,7 +13,7 @@ def pair(x):
     return list(x) if isinstance(x, tuple) else [x, x]
 
 
-def convert(model, shape, name="My network", labels=None, sample=None):
+def convert(model, shape, name="My network", labels=None, sample=None, *, checkpoint=False):
     """Shape excludes the batch axis. Use [features] or [channels, height, width]."""
     if not isinstance(model, nn.Sequential):
         raise TypeError("Expected nn.Sequential. Arbitrary module trees may have skip connections.")
@@ -21,7 +21,18 @@ def convert(model, shape, name="My network", labels=None, sample=None):
         raise ValueError("Expected a positive input shape [D] or [C,H,W]")
     layers = []
     dims = len(shape)
-    for m in model:
+    for key, m in model._modules.items():
+        if checkpoint and type(m) in (nn.BatchNorm2d, nn.BatchNorm1d):
+            expected = "conv2d" if type(m) is nn.BatchNorm2d else "dense"
+            if (not layers or layers[-1]["type"] != expected or not m.affine
+                    or not m.track_running_stats or "bn" in layers[-1]
+                    or "activation" in layers[-1]):
+                raise ValueError("Use affine BatchNorm directly after Conv2d or Linear")
+            layers[-1].update(bn=key, eps=m.eps)
+            continue
+        if checkpoint and type(m) is nn.AdaptiveAvgPool2d and pair(m.output_size) == [1, 1]:
+            layers.append(dict(type="globalavg"))
+            continue
         if type(m) in (nn.Dropout, nn.Dropout2d, nn.Identity):
             continue
         if type(m) is nn.Flatten:
@@ -56,7 +67,9 @@ def convert(model, shape, name="My network", labels=None, sample=None):
                         stride=pair(m.stride or m.kernel_size))
         else:
             raise TypeError(f"Unsupported layer {type(m).__name__}")
-        if hasattr(m, "weight"):
+        if checkpoint and hasattr(m, "weight"):
+            item["key"] = key
+        elif hasattr(m, "weight"):
             item["weight"] = m.weight.detach().cpu().tolist()
             if m.bias is not None:
                 item["bias"] = m.bias.detach().cpu().tolist()
@@ -82,3 +95,24 @@ def convert(model, shape, name="My network", labels=None, sample=None):
 def export_model(model, shape, path="network.json", **kwargs):
     config = convert(model, shape, **kwargs)
     Path(path).write_text(json.dumps(config,allow_nan=False), encoding="utf-8")
+
+
+def export_checkpoint(model, shape, path="network.pth", *, labels=None,
+                      normalization="unit", sample=None):
+    """Save a flat Sequential CNN with its operations and optional unnormalized sample."""
+    if len(shape) != 3 or shape[0] not in (1, 3):
+        raise ValueError("Use [1,H,W] or [3,H,W]")
+    if normalization not in ("unit", "center", "imagenet", "mnist"):
+        raise ValueError("Unknown normalization")
+    if (normalization == "mnist" and shape[0] != 1 or
+            normalization == "imagenet" and shape[0] != 3):
+        raise ValueError("Wrong channel count for normalization")
+    plan = convert(model, shape, labels=labels, sample=sample, checkpoint=True)
+    first = next((layer for layer in plan["layers"] if "key" in layer), None)
+    if not first or first["type"] != "conv2d":
+        raise ValueError("Expected a convolutional neural network")
+    if sample is None:
+        del plan["sample"]
+    plan.update(version=1, normalization=normalization)
+    tensors = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    torch.save(dict(state_dict=tensors, fmri_json=json.dumps(plan, allow_nan=False)), path)

@@ -2,7 +2,7 @@
 
 Follow one input through a neural network, one neuron at a time. Each circle represents a scalar activation. The arrows follow the connections used by the forward pass.
 
-**[Download the viewer](https://github.com/III-Derek/FMRI-for-Deep-Neural-Networks/raw/refs/heads/main/index.html)** and open the saved HTML file in a browser. All three example models are included. You need no server or Python installation to run the viewer. The page works offline and keeps your inputs on your device.
+**[Open the viewer in your browser](https://iii-derek.github.io/fmri-viewer/)**. The page includes three trained models. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
 
 ## Try it
 
@@ -28,7 +28,31 @@ White circles await their turn. Blue intensity shows the absolute activation div
 
 A dense edge represents a nonzero weight. Bias is a property of the destination neuron. A convolutional edge connects one real input location in the receptive field, with the corresponding shared kernel weight. Pooling shows every candidate in a window, including candidates that did not win a maximum. Flattening preserves channel-first order. Activations are fused with their layer. Softmax normalizes the whole output vector, with incoming arrows showing the preceding affine calculation. This is a network wiring diagram, not a gradient or attribution map.
 
-## Use your own network
+## Load CNN weights from PyTorch
+
+1. Choose **Load model** and select a PyTorch `.pth` or `.pt` checkpoint.
+2. Verify the input size, normalization and layer settings, then click **Load CNN**. Use **Architecture details** to edit the operations as JSON.
+3. Choose **Upload image**. The browser resizes and center-crops the image, normalizes it, computes a forward pass in a worker, and starts playback. Click the thumbnail to draw or edit pixel values. Use **Run** to replay an edited input or an embedded sample.
+4. Zoom into each feature map to see individual circles. Hover or click for the exact nonzero connections. The overview uses one pixel per activation before scaling, arrows between layers and curves for shortcuts. The path count includes all valid kernel positions, even for zero weights. The inspector lists up to 2,000 incoming weights.
+5. The last frame shows the largest output score for a classifier. Softmax produces a percentage. The standard 1,000-output ResNet template assumes TorchVision ImageNet class order.
+
+**What weights can tell you.** A state dictionary gives tensor names and shapes. It often omits strides, pooling, activation functions, preprocessing, and even the execution order. The viewer recognizes standard TorchVision ResNet-18, 34, 50 and 101 layouts and suggests settings for simple sequential CNNs. Always check these against your training code. Different architectures can fit the same weights. ImageNet preprocessing scales the image to cover the crop by a factor of 256/224 before center cropping. Browser image interpolation can differ from training libraries.
+
+Use an uncompressed ZIP checkpoint from `torch.save(model.state_dict(), "weights.pth")`. Common wrappers such as `state_dict` and `model_state_dict` work with supported metadata. The data reader accepts a limited set of PyTorch tensor records and never executes Python. Save contiguous weights only if a training checkpoint includes unsupported objects.
+
+For a flat `nn.Sequential` CNN, save its operations alongside its weights to eliminate guesswork. For example, run the following with a trained RGB model expecting 32 × 32 pixel inputs scaled to [0, 1].
+
+```python
+from export_model import export_checkpoint
+
+export_checkpoint(model, [3, 32, 32], "my_cnn.pth", normalization="unit")
+```
+
+The checkpoint contains `state_dict` and a versioned `fmri_json` string. Supported operations include ungrouped Conv2d, inference BatchNorm, ReLU, tanh, sigmoid, max and average pooling, global average pooling, residual addition, flattening, Linear and vector softmax. The sequential exporter handles a flat chain. Full Python model objects, arbitrary control flow, grouped convolutions and transformers are unsupported.
+
+The checkpoint viewer accepts single grayscale or RGB images up to 1024 × 1024, 240 MiB checkpoints, 256 operations, 12 million scalar activations and 15 billion candidate paths. Additional per-layer compute and memory limits apply. Larger models require more browser memory.
+
+## Load a JSON network
 
 Choose **Load model** and select a JSON file with architecture and weights. Here is a complete example with two inputs and two output neurons.
 
@@ -73,11 +97,13 @@ export_model(model, [3], "network.json", name="My classifier",
 
 The exporter handles flat sequences of supported dense, ungrouped convolution, pooling, flatten and activation modules. Dropout is inactive during evaluation. Unsupported modules raise an error. Arbitrary PyTorch graphs, attention and recurrent layers require additional operators. A weights-only checkpoint cannot specify the computation graph by itself.
 
-### Practical limits
+### JSON model limits
 
 The viewer supports one example per pass, up to 512 operations, 50,000 neurons, 500,000 nonzero connections, five million candidate kernel applications per spatial layer and files under 32 MiB. Above 20,000 connections the overview draws the neurons and shows links on hover or selection. At small scales zoom in for values or arrowheads. Very large networks can exceed these limits even when their parameter counts are small.
 
 ## Development
+
+[checkpoint.js](checkpoint.js) reads PyTorch tensors. [cnn.js](cnn.js) constructs the computation graph and evaluates it. [import.js](import.js) handles review, image preprocessing and worker execution. [spatial.js](spatial.js) draws feature maps and computes incident edges on demand. [categories.js](categories.js) contains the TorchVision ImageNet labels and license.
 
 [engine.js](engine.js) builds the graph and evaluates it. [viewer.js](viewer.js) handles input, rendering and playback. [viewer.html](viewer.html) contains the layout and styles. [models.json](models.json) contains the example weights.
 
@@ -90,6 +116,7 @@ node --test test.mjs
 
 # Optional numerical comparison against PyTorch with python on PATH
 PYTORCH_TEST=1 node --test test.mjs
+python -m unittest test_cnn
 
 # Optional example training, requires torch and scikit-learn
 python examples.py

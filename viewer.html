@@ -428,6 +428,9 @@
         gap: 12px;
       }
       #stage {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 36vw;
         color: #395373;
         white-space: nowrap;
       }
@@ -722,6 +725,133 @@
           display: none;
         }
       }
+      #cnnDialog {
+        width: 650px;
+        max-height: 92dvh;
+        overflow: auto;
+      }
+      #cnnDialog .row {
+        gap: 12px;
+      }
+      #cnnDialog .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr 2fr;
+        gap: 12px;
+        margin: 15px 0;
+      }
+      #cnnDialog label {
+        display: grid;
+        gap: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+      #cnnDialog input,
+      #cnnDialog select {
+        appearance: auto;
+        max-width: none;
+        width: 100%;
+        border: 1px solid var(--line);
+        padding: 8px;
+        background: white;
+        border-radius: 7px;
+        color: #142744;
+        font-size: 13px;
+      }
+      #cnnDialog summary {
+        cursor: pointer;
+        padding: 10px 0;
+        font-weight: 550;
+      }
+      #cnnDialog table {
+        border-collapse: collapse;
+        width: 100%;
+        text-align: left;
+        font-size: 12px;
+      }
+      #cnnDialog th,
+      #cnnDialog td {
+        padding: 7px 5px;
+        border-bottom: 1px solid var(--line);
+        overflow-wrap: anywhere;
+      }
+      #cnnDialog td:first-child {
+        max-width: 150px;
+      }
+      #cnnDialog th {
+        color: var(--muted);
+        font-size: 11px;
+      }
+      #cnnDialog table input {
+        min-width: 46px;
+        max-width: 60px;
+      }
+      #cnnDialog table select {
+        min-width: 82px;
+        padding: 7px 3px;
+      }
+      #cnnDialog .table {
+        overflow: auto;
+        max-height: 34vh;
+      }
+      #cnnDialog .foot {
+        margin-top: 12px;
+      }
+      #cnnDialog #review {
+        background: #f1f6ff;
+        border-radius: 9px;
+        padding: 12px 14px;
+        color: #325482;
+      }
+      #cnnError {
+        color: #aa2929;
+      }
+      #cnnName {
+        overflow-wrap: anywhere;
+      }
+      #prediction {
+        position: absolute;
+        max-width: 90vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        right: 3vw;
+        top: 95px;
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 9px 13px;
+        color: var(--blue);
+        font-weight: 600;
+        font-size: 13px;
+        pointer-events: none;
+      }
+      #notice {
+        pointer-events: none;
+      }
+      #mini {
+        cursor: pointer;
+      }
+      #mini:focus-visible {
+        outline: 2px solid var(--blue);
+      }
+      #busy {
+        width: 350px;
+      }
+      @media (max-width: 580px) {
+        #cnnDialog {
+          padding: 15px;
+        }
+        #cnnDialog .grid {
+          grid-template-columns: 1fr 1fr;
+        }
+        #cnnDialog label:last-child {
+          grid-column: 1/-1;
+        }
+        #prediction {
+          top: 98px;
+        }
+      }
     </style>
   </head>
   <body>
@@ -745,10 +875,19 @@
         ><select id="models" aria-label="Model"></select
         ><i data-i="down"></i>
       </div>
-      <button id="load" title="Load network JSON" aria-label="Load model">
+      <button
+        id="load"
+        title="Load a PyTorch CNN (.pth) or network JSON"
+        aria-label="Load model"
+      >
         <i data-i="load"></i><span>Load model</span>
       </button>
-      <input type="file" accept=".json,application/json" hidden id="file" />
+      <input
+        type="file"
+        accept=".pth,.pt,.json,application/json"
+        hidden
+        id="file"
+      />
     </header>
     <main id="space">
       <canvas
@@ -790,6 +929,7 @@
         </div>
         <div class="count" id="count"></div>
       </div>
+      <div id="prediction" hidden></div>
       <div id="inspect" hidden></div>
       <div id="notice" role="alert" hidden></div>
     </main>
@@ -859,6 +999,66 @@
         <button id="apply" class="primary">
           <i data-i="run"></i>Run forward pass
         </button>
+      </div>
+    </dialog>
+    <input type="file" hidden id="uploadImage" accept="image/*" />
+    <dialog id="cnnDialog">
+      <div class="row">
+        <h2>Load CNN weights</h2>
+        <div class="push"></div>
+        <button class="plain" id="dismiss" aria-label="Close model settings">
+          <i data-i="close"></i>
+        </button>
+      </div>
+      <p id="cnnName"></p>
+      <p id="review"></p>
+      <div class="grid">
+        <label
+          >Height<input id="height" type="number" min="1" max="1024"
+        /></label>
+        <label
+          >Width<input id="width" type="number" min="1" max="1024"
+        /></label>
+        <label
+          >Image normalization<select id="normalization">
+            <option value="unit">Pixels 0 to 1</option>
+            <option value="imagenet">ImageNet RGB</option>
+            <option value="center">Pixels −1 to 1</option>
+            <option value="mnist">MNIST grayscale</option>
+            <option value="custom">Custom mean and std</option>
+          </select></label
+        >
+      </div>
+      <div id="customNorm" hidden>
+        <label>Mean, comma separated<input id="mean" /></label
+        ><label>Standard deviation, comma separated<input id="std" /></label>
+      </div>
+      <div class="table"><table id="layerTable"></table></div>
+      <details id="advanced">
+        <summary>Architecture details</summary>
+        <p>
+          Edit the ordered layer list if needed. Layer 0 is the input. A dense
+          layer flattens the previous tensor. Use the state dictionary keys
+          shown above.
+        </p>
+        <textarea
+          id="plan"
+          rows="8"
+          aria-label="CNN architecture JSON"
+        ></textarea>
+      </details>
+      <p id="cnnError" role="alert"></p>
+      <div class="row foot">
+        <span class="sub">Files stay in this browser.</span>
+        <div class="push"></div>
+        <button id="confirmCNN" class="primary">Load CNN</button>
+      </div>
+    </dialog>
+    <dialog id="busy">
+      <div class="row">
+        <strong id="busyMsg">Running CNN…</strong>
+        <div class="push"></div>
+        <button id="cancelJob">Cancel</button>
       </div>
     </dialog>
     <!--SCRIPTS-->

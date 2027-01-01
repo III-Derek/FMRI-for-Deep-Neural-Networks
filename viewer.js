@@ -68,6 +68,7 @@ function describe(l) {
   const op = {
     conv2d: "Conv2D",
     avgpool2d: "Avg pool",
+    globalavg: "Global avg",
     maxpool2d: "Max pool",
     add: "Add",
     dense: "Dense",
@@ -84,7 +85,7 @@ function describe(l) {
         : "")
     );
   return (
-    (l.activation === "linear"
+    (net.cnn || l.activation === "linear"
       ? op
       : { relu: "ReLU", sigmoid: "Sigmoid", softmax: "Softmax", tanh: "Tanh" }[
           l.activation
@@ -94,6 +95,7 @@ function describe(l) {
   );
 }
 function layout() {
+  if (net.cnn) return layoutCNN();
   let left = 0,
     height = 0;
   const compact = canvas.clientWidth < 600 && net.graph.length <= 5;
@@ -164,7 +166,11 @@ function fit() {
   draw();
 }
 function zoom(f, x = bounds.x, y = bounds.y) {
-  const z = clamp(scale * f, base * 0.2, Math.max(20, base * 50));
+  const z = clamp(
+    scale * f,
+    base * 0.2,
+    Math.max(net.cnn ? 1600 : 20, base * 50),
+  );
   cx = x - ((x - cx) * z) / scale;
   cy = y - ((y - cy) * z) / scale;
   scale = z;
@@ -298,93 +304,96 @@ function draw() {
   ctx.clearRect(0, 0, W, H);
   ctx.translate(cx, cy);
   ctx.scale(scale, scale);
-  const focus = selected || hover;
-  const links = focus ? [...focus.incoming, ...focus.outgoing] : [];
-  const adjacent = new Set(links.flatMap((e) => [e.a, e.b]));
-  if (net.edges.length <= 20000)
-    for (const e of net.edges) edge(e, false, !!focus);
-  for (const e of links) edge(e, true, false);
-  const y = box.top + 27;
-  for (const l of net.graph) {
-    const i = l.index,
-      done = progress >= i,
-      active = Math.floor(progress) === i;
-    const labelSize = Math.min(
-      19 / scale,
-      Math.max(17, 12 / scale),
-      (l.width + 105) / 6,
-    );
-    const labelColor = active ? "#155ed9" : done ? "#243f62" : "#617896";
-    if (l.x * scale + cx > -110 && l.x * scale + cx < W + 110) {
-      textAt(title(i), l.x, y, labelSize, labelColor, 650);
-      textAt(
-        describe(l),
-        l.x,
-        y + labelSize * 1.42,
-        labelSize * 0.76,
-        "#667f9e",
+  if (net.cnn) drawCNN();
+  else {
+    const focus = selected || hover;
+    const links = focus ? [...focus.incoming, ...focus.outgoing] : [];
+    const adjacent = new Set(links.flatMap((e) => [e.a, e.b]));
+    if (net.edges.length <= 20000)
+      for (const e of net.edges) edge(e, false, !!focus);
+    for (const e of links) edge(e, true, false);
+    const y = box.top + 27;
+    for (const l of net.graph) {
+      const i = l.index,
+        done = progress >= i,
+        active = Math.floor(progress) === i;
+      const labelSize = Math.min(
+        19 / scale,
+        Math.max(17, 12 / scale),
+        (l.width + 105) / 6,
       );
-    }
-    for (const n of l.nodes) {
-      const { x, y, r } = n,
-        sx = x * scale + cx,
-        sy = y * scale + cy,
-        sr = r * scale;
-      if (sx + sr < 0 || sx - sr > W || sy + sr < 0 || sy - sr > H) continue;
-      const value = l.peak ? Math.abs(n.value) / l.peak : 0;
-      const hot = n === focus;
-      if (focus && !hot && !adjacent.has(n)) ctx.globalAlpha = 0.38;
-      if (hot || adjacent.has(n))
-        disc(x, y, r + 4 / scale, "#ecf6ff", "#237af1", 1.5 / scale);
-      if (done && sr > 11) {
-        ctx.shadowColor = "rgba(23,102,225," + (0.07 + 0.22 * value) + ")";
-        ctx.shadowBlur = active ? 16 : 9;
-        if (active && playing) disc(x, y, r + 5 / scale, "#307dff21");
-      }
-      disc(
-        x,
-        y,
-        r,
-        done ? blue(value) : "#fff",
-        done ? blue(0.35 + 0.65 * value) : "#90a6c0",
-        Math.min(1.8 / scale, r * 0.12),
-      );
-      ctx.shadowBlur = 0;
-      if (sr >= 12) {
-        const label = done
-          ? Math.abs(n.value) < 10
-            ? n.value.toFixed(2)
-            : Number(n.value.toPrecision(3)).toString()
-          : "";
-        const font = Math.min(
-          20 / scale,
-          r * 0.48,
-          (r * 2.75) / Math.max(label.length, 1),
-        );
-        textAt(label, x, y, font, value > 0.53 ? "white" : "#113569", 600);
-      }
-      if (
-        sr >= 6 &&
-        l.dims.length === 1 &&
-        l.nodes.length <= 16 &&
-        (i === 0 || i === end())
-      ) {
-        const name =
-          i === 0
-            ? "x" + String(n.j + 1).replace(/\d/g, (k) => "₀₁₂₃₄₅₆₇₈₉"[k])
-            : (net.spec.labels?.[n.j] ?? "y" + (n.j + 1));
+      const labelColor = active ? "#155ed9" : done ? "#243f62" : "#617896";
+      if (l.x * scale + cx > -110 && l.x * scale + cx < W + 110) {
+        textAt(title(i), l.x, y, labelSize, labelColor, 650);
         textAt(
-          name.slice(0, 12),
-          i === 0
-            ? x - r - 29
-            : x + r + Math.max(34, Math.min(50, 8 * name.length)),
-          y,
-          Math.min(16 / scale, Math.max(14, 10 / scale), r * 1.6),
-          "#527094",
-          550,
+          describe(l),
+          l.x,
+          y + labelSize * 1.42,
+          labelSize * 0.76,
+          "#667f9e",
         );
       }
-      ctx.globalAlpha = 1;
+      for (const n of l.nodes) {
+        const { x, y, r } = n,
+          sx = x * scale + cx,
+          sy = y * scale + cy,
+          sr = r * scale;
+        if (sx + sr < 0 || sx - sr > W || sy + sr < 0 || sy - sr > H) continue;
+        const value = l.peak ? Math.abs(n.value) / l.peak : 0;
+        const hot = n === focus;
+        if (focus && !hot && !adjacent.has(n)) ctx.globalAlpha = 0.38;
+        if (hot || adjacent.has(n))
+          disc(x, y, r + 4 / scale, "#ecf6ff", "#237af1", 1.5 / scale);
+        if (done && sr > 11) {
+          ctx.shadowColor = "rgba(23,102,225," + (0.07 + 0.22 * value) + ")";
+          ctx.shadowBlur = active ? 16 : 9;
+          if (active && playing) disc(x, y, r + 5 / scale, "#307dff21");
+        }
+        disc(
+          x,
+          y,
+          r,
+          done ? blue(value) : "#fff",
+          done ? blue(0.35 + 0.65 * value) : "#90a6c0",
+          Math.min(1.8 / scale, r * 0.12),
+        );
+        ctx.shadowBlur = 0;
+        if (sr >= 12) {
+          const label = done
+            ? Math.abs(n.value) < 10
+              ? n.value.toFixed(2)
+              : Number(n.value.toPrecision(3)).toString()
+            : "";
+          const font = Math.min(
+            20 / scale,
+            r * 0.48,
+            (r * 2.75) / Math.max(label.length, 1),
+          );
+          textAt(label, x, y, font, value > 0.53 ? "white" : "#113569", 600);
+        }
+        if (
+          sr >= 6 &&
+          l.dims.length === 1 &&
+          l.nodes.length <= 16 &&
+          (i === 0 || i === end())
+        ) {
+          const name =
+            i === 0
+              ? "x" + String(n.j + 1).replace(/\d/g, (k) => "₀₁₂₃₄₅₆₇₈₉"[k])
+              : (net.spec.labels?.[n.j] ?? "y" + (n.j + 1));
+          textAt(
+            name.slice(0, 12),
+            i === 0
+              ? x - r - 29
+              : x + r + Math.max(34, Math.min(50, 8 * name.length)),
+            y,
+            Math.min(16 / scale, Math.max(14, 10 / scale), r * 1.6),
+            "#527094",
+            550,
+          );
+        }
+        ctx.globalAlpha = 1;
+      }
     }
   }
   $("percent").textContent = Math.round((100 * scale) / base) + "%";
@@ -394,7 +403,19 @@ function draw() {
     (100 * progress) / end() +
     "%, #e0e9f5 0)";
   const i = Math.floor(progress);
-  $("stage").textContent = title(i);
+  $("stage").textContent = net.cnn
+    ? i === 0
+      ? "Input"
+      : net.graph[i].key.slice(0, 24)
+    : title(i);
+  $("prediction").hidden = !(
+    net.cnn &&
+    net.ready &&
+    i === end() &&
+    net.result &&
+    !selected
+  );
+  if (!$("prediction").hidden) $("prediction").textContent = net.result;
   $("step").textContent = i + 1 + " / " + net.graph.length;
   $("prev").disabled = progress === 0;
   $("next").disabled = progress >= end();
@@ -435,7 +456,12 @@ function inspect() {
   };
   row.append(titleEl, close);
   panel.append(row);
-  line("Activation", progress >= i ? fmt(v.value) : "Pending");
+  line(
+    "Activation",
+    progress >= i && (!net.cnn || net.ready) ? fmt(v.value) : "Pending",
+  );
+  if (net.cnn && i) line("Layer", l.key);
+  if (l.bn) line("Batch norm", "Inference");
   line(
     "Operation",
     l.op + (l.activation === "linear" ? "" : " / " + l.activation),
@@ -455,9 +481,10 @@ function inspect() {
     const sum = document.createElement("summary");
     sum.textContent = l.op === "maxpool2d" ? "Pool inputs" : "Incoming weights";
     details.append(sum);
+    if (v.incoming.length > 2000) sum.textContent += " (first 2,000)";
     details.ontoggle = () => {
       if (!details.open || details.children.length > 1) return;
-      for (const e of v.incoming) {
+      for (const e of v.incoming.slice(0, 2000)) {
         const code = document.createElement("code");
         code.style.display = "block";
         code.textContent =
@@ -472,6 +499,10 @@ function inspect() {
   }
 }
 function play(on) {
+  if (on && net.cnn && !net.ready) {
+    notice("Upload an image or edit the input before playing.");
+    return;
+  }
   cancelAnimationFrame(frame);
   playing = on;
   if (on && progress >= end()) progress = 0;
@@ -487,7 +518,7 @@ function tick(now) {
   if (!playing) return;
   progress = Math.min(
     end(),
-    progress + (Math.min(90, now - last) * Number($("speed").value)) / 1250,
+    progress + (clamp(now - last, 0, 90) * Number($("speed").value)) / 1250,
   );
   last = now;
   if (progress >= end()) {
@@ -508,7 +539,7 @@ $("next").onclick = () => seek(Math.floor(progress) + 1);
 $("slider").oninput = (e) => seek(+e.target.value);
 window.addEventListener("keydown", (e) => {
   if (
-    $("edit").open ||
+    document.querySelector("dialog[open]") ||
     e.metaKey ||
     e.ctrlKey ||
     ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)
@@ -535,6 +566,7 @@ window.addEventListener("keydown", (e) => {
 function hit(x, y) {
   const xx = (x - cx) / scale,
     yy = (y - cy) / scale;
+  if (net.cnn) return cnnHit(xx, yy);
   for (const l of net.graph) {
     if (Math.abs(l.x - xx) > l.width / 2) continue;
     for (const v of l.nodes)
@@ -615,7 +647,7 @@ canvas.addEventListener(
 );
 function isImage() {
   const [c, h, w] = net.spec.shape;
-  return (c === 1 || c === 3) && h > 0 && w > 0 && h * w <= 50000;
+  return (c === 1 || c === 3) && h > 0 && w > 0 && h * w <= 1048576;
 }
 function bitmap(el, values) {
   const [c, h, w] = net.spec.shape;
@@ -659,10 +691,24 @@ function fields() {
     button.textContent =
       "Edit " + net.spec.shape.join(" × ") + (isImage() ? " image" : " values");
     button.onclick = openEditor;
+    if (isImage()) {
+      const thumb = $("mini");
+      thumb.title = "Edit input values or draw an image";
+      thumb.tabIndex = 0;
+      thumb.setAttribute("role", "button");
+      thumb.ariaLabel = "Edit image";
+      thumb.onclick = openEditor;
+      thumb.onkeydown = (e) => {
+        if (e.key === "Enter") openEditor();
+      };
+      button.textContent = "Upload image";
+      button.onclick = () => $("uploadImage").click();
+    }
     group.append(button);
   }
 }
 function run(values) {
+  if (net.cnn) return runCNN(values);
   forward(net, values);
   inputs = values;
   selected = hover = null;
@@ -684,12 +730,18 @@ const pad = $("drawing");
 let draft;
 function draftValues(values) {
   draft = values.slice();
-  $("numbers").value = draft.map((x) => Number(x.toPrecision(8))).join(", ");
+  $("numbers").value =
+    draft.length > 16384
+      ? ""
+      : Array.from(draft, (x) => Number(x.toPrecision(8))).join(", ");
+  $("numbers").placeholder =
+    "Image ready. Paste " + draft.length + " numbers here to replace it.";
   if (isImage()) bitmap(pad, draft);
   $("dialogError").textContent = "";
 }
 function parseValues() {
   const s = $("numbers").value.trim();
+  if (!s && draft.length > 16384) return draft.slice();
   check(s, "Enter some values first.");
   const values = s.startsWith("[")
     ? JSON.parse(s).flat(Infinity)
@@ -702,7 +754,9 @@ function parseValues() {
 }
 function openEditor() {
   play(false);
+  $("sample").hidden = !net.spec.sample;
   $("image").hidden = pad.hidden = !isImage();
+  pad.style.aspectRatio = net.spec.shape[2] + "/" + net.spec.shape[1];
   $("desc").textContent =
     "Shape [" +
     net.spec.shape.join(", ") +
@@ -737,33 +791,9 @@ $("picture").onchange = async (e) => {
   e.target.value = "";
   if (!file) return;
   try {
-    const img = await createImageBitmap(file);
-    const [c, h, w] = net.spec.shape;
-    const k = Math.max(w / img.width, h / img.height);
-    const g = pad.getContext("2d");
-    g.fillStyle = "black";
-    g.fillRect(0, 0, w, h);
-    g.drawImage(
-      img,
-      (w - img.width * k) / 2,
-      (h - img.height * k) / 2,
-      img.width * k,
-      img.height * k,
-    );
-    img.close();
-    const pixels = g.getImageData(0, 0, w, h).data;
-    draftValues(
-      inputs.map((_, i) => {
-        const pos = (i % (w * h)) * 4;
-        return (
-          (c === 3
-            ? pixels[pos + Math.floor(i / (w * h))]
-            : pixels[pos] * 0.299 +
-              pixels[pos + 1] * 0.587 +
-              pixels[pos + 2] * 0.114) / 255
-        );
-      }),
-    );
+    const model = net;
+    const data = await imageValues(file, model);
+    if (net === model && $("edit").open) draftValues(data);
   } catch (err) {
     $("dialogError").textContent = err.message;
   }
@@ -797,9 +827,9 @@ pad.onpointermove = (e) => {
 };
 function loadModel(index, animate = true) {
   const model = examples[index],
-    next = build(model);
+    next = model.cnn ? newCNN(model) : build(model);
   const sample = model.sample || new Array(next.inputSize).fill(0);
-  forward(next, sample);
+  if (!model.cnn) forward(next, sample);
   selected = hover = null;
   chosen = index;
   net = next;
@@ -811,17 +841,24 @@ function loadModel(index, animate = true) {
     "<b>" +
     net.count.toLocaleString() +
     "</b> neurons <span>·</span> <b>" +
-    net.edges.length.toLocaleString() +
-    "</b> connections";
+    (net.cnn ? net.connections : net.edges.length).toLocaleString() +
+    (net.cnn ? "</b> paths" : "</b> connections");
   $("notice").hidden = true;
-  if (net.edges.length > 20000)
+  if (!net.cnn && net.edges.length > 20000)
     notice(
       "Large graph. Select or hover over a neuron to see its exact connections.",
     );
-  progress = animate ? 0 : end();
+  if (net.cnn) animate = false;
+  progress = net.cnn || animate ? 0 : end();
   fields();
   resize();
   play(animate);
+  if (net.cnn)
+    notice(
+      net.spec.sample
+        ? "CNN ready. Press Run for the sample or choose Upload image."
+        : "CNN ready. Choose Upload image or click the input thumbnail to edit.",
+    );
 }
 examples.forEach((m, i) => $("models").add(new Option(m.name, i)));
 $("models").onchange = (e) => {
@@ -838,9 +875,14 @@ $("file").onchange = async (e) => {
   e.target.value = "";
   if (!file) return;
   try {
+    if (/\.(?:pth|pt)$/i.test(file.name)) {
+      await reviewCNN(file);
+      return;
+    }
     check(file.size < 32 * 1024 * 1024, "File exceeds 32 MiB.");
     const model = JSON.parse(await file.text());
     model.name = String(model.name || file.name);
+    delete model.cnn;
     const i = examples.length;
     examples.push(model);
     $("models").add(new Option(model.name, i));
