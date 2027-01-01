@@ -20,64 +20,29 @@ function tensor(x, dims) {
     x.every((row) => tensor(row, dims.slice(1)))
   );
 }
-function build(spec) {
-  const { shape, layers } = spec;
-  check(
-    Array.isArray(shape) &&
-      [1, 3].includes(shape.length) &&
-      shape.every(positive),
-    "Input shape must be [features] or [channels, height, width].",
-  );
-  check(
-    Array.isArray(layers) && layers.length > 0 && layers.length <= 512,
-    "Choose a network with 1 to 512 layers.",
-  );
-  const graph = [],
-    edges = [];
-  let count = 0;
-  function column(dims, op, activation = "linear") {
-    const n = sizeOf(dims);
-    count += n;
-    check(
-      count <= 50000,
-      "Network exceeds 50,000 neurons. Use a smaller model.",
-    );
-    check(
-      Object.hasOwn(acts, activation),
-      "Unsupported activation " + activation,
-    );
-    const layer = { dims, op, activation, index: graph.length, nodes: [] };
-    for (let j = 0; j < n; j++)
-      layer.nodes.push({
-        layer,
-        j,
-        incoming: [],
-        outgoing: [],
-        bias: 0,
-        value: 0,
-      });
-    graph.push(layer);
-    return layer;
-  }
-  function link(a, b, w) {
-    if (w === 0) return;
-    check(
-      edges.length < 500000,
-      "Network exceeds 500,000 nonzero connections.",
-    );
-    const edge = { a, b, w };
-    a.outgoing.push(edge);
-    b.incoming.push(edge);
-    edges.push(edge);
-  }
-  column(shape, "input");
-  for (const s of layers) {
-    const prev = graph.at(-1),
-      w = s.weight,
-      b = s.bias,
-      op = s.type,
-      act = s.activation ?? "linear";
-    if (op === "dense") {
+// Extensible operation registry for scalar graphs.
+const operationRegistry = new Map();
+function registerOperation(name, handler) {
+  check(typeof name === "string" && name.length && !operationRegistry.has(name), "Invalid or duplicate operation " + name);
+  check(typeof handler.build === "function" && typeof handler.reduce === "function", "Operation requires build and reduce");
+  operationRegistry.set(name, Object.freeze({...handler}));
+}
+function getOperation(name) {
+  const handler = operationRegistry.get(name);
+  check(handler, "Unsupported layer " + name);
+  return handler;
+}
+function weightedSum(v, values) {
+  let z = v.bias;
+  for (const {a,w} of v.incoming) z += values[a.layer.index][a.j] * w;
+  return z;
+}
+function maximum(v, values) {
+  let z = -Infinity;
+  for (const {a,w} of v.incoming) z = Math.max(z, values[a.layer.index][a.j] * w);
+  return z;
+}
+function buildDense(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;
       const n = w?.length;
       check(
         positive(n) && tensor(w, [n, prev.nodes.length]),
@@ -94,7 +59,9 @@ function build(spec) {
         v.bias = b?.[i] ?? 0;
         w[i].forEach((x, j) => link(prev.nodes[j], v, x));
       });
-    } else if (op === "add") {
+
+}
+function buildAdd(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;
       const other = graph[s.from];
       check(
         Number.isInteger(s.from) &&
@@ -107,14 +74,12 @@ function build(spec) {
         link(prev.nodes[i], v, 1);
         link(other.nodes[i], v, 1);
       });
-    } else {
-      check(
-        ["conv2d", "avgpool2d", "maxpool2d"].includes(op),
-        "Unsupported layer " + op,
-      );
+
+}
+function buildSpatial(context, config) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;
       check(prev.dims.length === 3, "Spatial operations need [C,H,W] input.");
       const [C, H, W] = prev.dims,
-        conv = op === "conv2d";
+        conv = config.convolution;
       const O = conv ? w?.length : C;
       const kernel = conv
         ? [w?.[0]?.[0]?.length, w?.[0]?.[0]?.[0]?.length]
@@ -171,13 +136,73 @@ function build(spec) {
                       v,
                       conv
                         ? w[o][c][r][k]
-                        : op === "avgpool2d"
-                          ? 1 / (R * S)
-                          : 1,
+                        : config.weight(R,S),
                     );
                 }
           }
-    }
+}
+registerOperation("dense", {build:buildDense, reduce:weightedSum});
+registerOperation("add", {build:buildAdd, reduce:weightedSum});
+registerOperation("conv2d", {build:c=>buildSpatial(c,{convolution:true}),reduce:weightedSum});
+registerOperation("avgpool2d", {build:c=>buildSpatial(c,{convolution:false,weight:(r,s)=>1/(r*s)}),reduce:weightedSum});
+registerOperation("maxpool2d", {build:c=>buildSpatial(c,{convolution:false,weight:()=>1}),reduce:maximum});
+
+function build(spec) {
+  const { shape, layers } = spec;
+  check(
+    Array.isArray(shape) &&
+      [1, 3].includes(shape.length) &&
+      shape.every(positive),
+    "Input shape must be [features] or [channels, height, width].",
+  );
+  check(
+    Array.isArray(layers) && layers.length > 0 && layers.length <= 512,
+    "Choose a network with 1 to 512 layers.",
+  );
+  const graph = [],
+    edges = [];
+  let count = 0;
+  function column(dims, op, activation = "linear") {
+    const n = sizeOf(dims);
+    count += n;
+    check(
+      count <= 50000,
+      "Network exceeds 50,000 neurons. Use a smaller model.",
+    );
+    check(
+      Object.hasOwn(acts, activation),
+      "Unsupported activation " + activation,
+    );
+    const layer = { dims, op, activation, index: graph.length, nodes: [] };
+    for (let j = 0; j < n; j++)
+      layer.nodes.push({
+        layer,
+        j,
+        incoming: [],
+        outgoing: [],
+        bias: 0,
+        value: 0,
+      });
+    graph.push(layer);
+    return layer;
+  }
+  function link(a, b, w) {
+    if (w === 0) return;
+    check(
+      edges.length < 500000,
+      "Network exceeds 500,000 nonzero connections.",
+    );
+    const edge = { a, b, w };
+    a.outgoing.push(edge);
+    b.incoming.push(edge);
+    edges.push(edge);
+  }
+  column(shape, "input");
+  for (const s of layers) {
+    const prev = graph.at(-1),
+      op = s.type,
+      act = s.activation ?? "linear";
+    getOperation(op).build({s,prev,graph,column,link,op,act});
   }
   const inputSize = graph[0].nodes.length;
   check(
@@ -202,14 +227,10 @@ function forward(net, inputs) {
   const values = [];
   for (const layer of net.graph) {
     const act = layer.activation;
+    const operation = layer.index ? getOperation(layer.op) : null;
     const out = layer.nodes.map((v) => {
       if (!layer.index) return inputs[v.j];
-      const pool = layer.op === "maxpool2d";
-      let z = pool ? -Infinity : v.bias;
-      for (const { a, w } of v.incoming) {
-        const term = values[a.layer.index][a.j] * w;
-        z = pool ? Math.max(z, term) : z + term;
-      }
+      const z = operation.reduce(v, values);
       check(finite(z), "Numerical overflow. Reduce the input magnitude.");
       return acts[act](z);
     });

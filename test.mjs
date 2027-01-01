@@ -137,3 +137,5 @@ print(json.dumps(results))
       }),
     );
   });
+
+test("custom operation registration",()=>{const {build,forward,registerOperation}=new Function(read("engine.js")+";return {build,forward,registerOperation}")();registerOperation("identity_test",{build:({prev,column,link,op,act})=>column(prev.dims,op,act).nodes.forEach((v,i)=>link(prev.nodes[i],v,1)),reduce:(v,values)=>values[v.incoming[0].a.layer.index][v.j]});assert.deepEqual(forward(build({shape:[2],layers:[{type:"identity_test"}]}),[2,-3])[1],[2,-3]);});

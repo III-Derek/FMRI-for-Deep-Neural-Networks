@@ -122,3 +122,7 @@ python -m unittest test_cnn
 python examples.py
 python build.py
 ```
+
+## Scalar operation registry
+
+Register new scalar graph operations with `registerOperation(name, {build, reduce})`. Built-in dense, add, convolution and pooling use this contract; existing graph and renderer interfaces are unchanged. Large CNN tensor execution and activation/rendering modularization are separate future work.
