@@ -50,7 +50,7 @@ export_checkpoint(model, [3, 32, 32], "my_cnn.pth", normalization="unit")
 
 The checkpoint contains `state_dict` and a versioned `fmri_json` string. Supported operations include ungrouped Conv2d, inference BatchNorm, ReLU, tanh, sigmoid, max and average pooling, global average pooling, residual addition, flattening, Linear and vector softmax. The sequential exporter handles a flat chain. Full Python model objects, arbitrary control flow, grouped convolutions and transformers are unsupported.
 
-The checkpoint viewer accepts single grayscale or RGB images up to 1024 × 1024, 240 MiB checkpoints, 256 operations, 12 million scalar activations and 15 billion candidate paths. Additional per-layer compute and memory limits apply. Larger models require more browser memory.
+The checkpoint viewer accepts single grayscale or RGB images up to 1024 × 1024, 240 MiB checkpoints, 256 operations, 50 million scalar activations and 15 billion candidate paths. Additional per-layer compute and memory limits apply. Larger models require more browser memory.
 
 ## Load a JSON network
 
