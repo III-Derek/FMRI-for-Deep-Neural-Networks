@@ -1,0 +1,97 @@
+# FMRI for Deep Neural Networks
+
+Follow one input through a neural network, one neuron at a time. Each circle represents a scalar activation. The arrows follow the connections used by the forward pass.
+
+**[Download the viewer](https://github.com/III-Derek/FMRI-for-Deep-Neural-Networks/raw/refs/heads/main/index.html)** and open the saved HTML file in a browser. All three example models are included. You need no server or Python installation to run the viewer. The page works offline and keeps your inputs on your device.
+
+## Try it
+
+1. The opening diagram shows a completed 3 → 4 → 4 → 2 network. Change the three numbers and press **Run**. Try all zeros, then all ones.
+2. Pause using the round button or Space. Drag the bottom slider in either direction, or use the previous and next buttons to move one layer at a time.
+3. Scroll or pinch to zoom. Drag to pan. The fit button brings the whole graph back into view.
+4. Click a neuron to isolate its connections and inspect its signed activation, bias and incoming weights. Click empty space to clear the selection.
+5. Switch to **Deep spiral** to explore nine hidden layers, or **Digit CNN** to draw a digit or upload an image. Use a bright digit on a dark background.
+
+| Example | Inputs | Purpose |
+| --- | --- | --- |
+| Threshold classifier | Three numbers, trained in [0, 1] | Predict whether their sum exceeds 1.5 |
+| Deep spiral | Two coordinates | Classify the arm of a synthetic spiral |
+| Digit CNN | 8 × 8 grayscale | Classify digits 0–9 using convolution and pooling |
+
+These are small trained demonstrations. The digit example uses the scikit-learn digits dataset. Example outputs are for visualization only.
+
+## What the colors and edges mean
+
+White circles await their turn. Blue intensity shows the absolute activation divided by the largest absolute activation in that layer. An all-zero layer stays pale blue. The signed values are printed inside circles at sufficient zoom. Click a circle for more precision. Compare numerical values across layers because each layer uses its own color scale.
+
+**Run** computes a new forward pass in JavaScript. Playback reveals the stored result at an adjustable speed. Timing illustrates dependency order. It does not measure execution latency.
+
+A dense edge represents a nonzero weight. Bias is a property of the destination neuron. A convolutional edge connects one real input location in the receptive field, with the corresponding shared kernel weight. Pooling shows every candidate in a window, including candidates that did not win a maximum. Flattening preserves channel-first order. Activations are fused with their layer. Softmax normalizes the whole output vector, with incoming arrows showing the preceding affine calculation. This is a network wiring diagram, not a gradient or attribution map.
+
+## Use your own network
+
+Choose **Load model** and select a JSON file with architecture and weights. Here is a complete example with two inputs and two output neurons.
+
+```json
+{
+  "name": "Small classifier",
+  "shape": [2],
+  "sample": [0.45, 0.8],
+  "labels": ["A", "B"],
+  "layers": [
+    {"type": "dense", "weight": [[1, -1], [0, 2], [1, 1]], "bias": [0, -1, 0], "activation": "relu"},
+    {"type": "dense", "weight": [[1, 0, 1], [0, 1, -1]], "activation": "softmax"}
+  ]
+}
+```
+
+- Set the shape to a feature vector `[D]` or a tensor `[channels, height, width]`. Exclude the batch dimension. The optional sample is a flat list in input order. Omitted samples and biases default to zero.
+- Paste numbers for any input. For one or three channels the image editor also accepts a file, center-crops it to the input aspect ratio, and scales pixels to [0, 1]. Supply preprocessed numbers directly if the model needs different normalization.
+- Dense weights are ordered by output, then input. Spatial features automatically flatten before a dense layer.
+- A `conv2d` layer uses `weight[out][in][row][col]` with optional `bias`, `stride`, `padding` and `dilation`. Spatial sizes are height–width pairs. Convolution uses zero padding, unit stride and unit dilation by default.
+- `avgpool2d` and `maxpool2d` require a `kernel` pair. Stride defaults to kernel size. For residual addition, `{"type":"add","from":0}` adds the input layer to the previous layer, provided their shapes match. The input is layer zero.
+- Supported activations are `linear`, `relu`, `sigmoid`, `tanh` and flat-vector `softmax`. The default is linear.
+
+### Export from PyTorch
+
+Use Python with PyTorch installed. Pass a supported `nn.Sequential` with its trained weights already loaded. For example, given a checkpoint from the following architecture, run this code alongside [export_model.py](export_model.py).
+
+```python
+import torch
+from torch import nn
+from export_model import export_model
+
+model = nn.Sequential(
+    nn.Linear(3, 4), nn.Sigmoid(),
+    nn.Linear(4, 4), nn.Sigmoid(),
+    nn.Linear(4, 2), nn.Softmax(dim=1)
+)
+model.load_state_dict(torch.load("weights.pth", map_location="cpu", weights_only=True))
+export_model(model, [3], "network.json", name="My classifier",
+             sample=[0.85, 0.22, 0.49], labels=["Low", "High"])
+```
+
+The exporter handles flat sequences of supported dense, ungrouped convolution, pooling, flatten and activation modules. Dropout is inactive during evaluation. Unsupported modules raise an error. Arbitrary PyTorch graphs, attention and recurrent layers require additional operators. A weights-only checkpoint cannot specify the computation graph by itself.
+
+### Practical limits
+
+The viewer supports one example per pass, up to 512 operations, 50,000 neurons, 500,000 nonzero connections, five million candidate kernel applications per spatial layer and files under 32 MiB. Above 20,000 connections the overview draws the neurons and shows links on hover or selection. At small scales zoom in for values or arrowheads. Very large networks can exceed these limits even when their parameter counts are small.
+
+## Development
+
+[engine.js](engine.js) builds the graph and evaluates it. [viewer.js](viewer.js) handles input, rendering and playback. [viewer.html](viewer.html) contains the layout and styles. [models.json](models.json) contains the example weights.
+
+```bash
+# Rebuild the portable viewer with the Python standard library
+python3 build.py
+
+# Test the graph and the example networks with Node.js 20+
+node --test test.mjs
+
+# Optional numerical comparison against PyTorch with python on PATH
+PYTORCH_TEST=1 node --test test.mjs
+
+# Optional example training, requires torch and scikit-learn
+python examples.py
+python build.py
+```

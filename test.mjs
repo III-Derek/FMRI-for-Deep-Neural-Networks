@@ -1,0 +1,139 @@
+// Run with node --test test.mjs. No npm dependencies.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+const { build, forward } = new Function(
+  read("engine.js") + ";return {build,forward}",
+)();
+const models = JSON.parse(read("models.json"));
+
+test("exact topology for reference network", () => {
+  const n = build(models[0]);
+  assert.deepEqual(
+    n.graph.map((c) => c.nodes.length),
+    [3, 4, 4, 2],
+  );
+  assert.equal(n.count, 13);
+  assert.equal(n.edges.length, 36);
+  assert.equal(n.graph[2].nodes[0].incoming.length, 4);
+  const a = forward(n, [0, 0, 0]),
+    b = forward(n, [1, 1, 1]);
+  assert.ok(a.at(-1)[0] > 0.95 && b.at(-1)[1] > 0.95);
+  assert.equal(a[0][0], 0);
+});
+
+test("sparse dense layers, skip addition, stable softmax and input validation", () => {
+  const net = build({
+    shape: [2],
+    layers: [
+      {
+        type: "dense",
+        weight: [
+          [2, 0],
+          [0, -1],
+        ],
+        bias: [-1, 1],
+        activation: "relu",
+      },
+      { type: "add", from: 0 },
+      {
+        type: "dense",
+        weight: [
+          [1000, 1],
+          [999, 1],
+        ],
+        activation: "softmax",
+      },
+    ],
+  });
+  assert.equal(net.edges.length, 10);
+  const a = forward(net, [2, 3]);
+  assert.deepEqual(a[1], [3, 0]);
+  assert.deepEqual(a[2], [5, 3]);
+  assert.ok(Math.abs(a[3][0] - 1 / (1 + Math.exp(-5))) < 1e-12);
+  assert.throws(() => forward(net, [1]));
+  assert.throws(() => forward(net, [NaN, 1]));
+  assert.throws(() =>
+    build({ shape: [1], layers: [{ type: "dense", weight: [[1, 1]] }] }),
+  );
+});
+test("convolution windows and pooling use their own sources", () => {
+  const cnn = build({
+    shape: [1, 3, 3],
+    layers: [
+      {
+        type: "conv2d",
+        weight: [
+          [
+            [
+              [1, 2],
+              [3, 4],
+            ],
+          ],
+        ],
+      },
+      { type: "avgpool2d", kernel: [2, 2] },
+    ],
+  });
+  const out = forward(cnn, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(out[1], [37, 47, 67, 77]);
+  assert.deepEqual(out[2], [57]);
+  assert.deepEqual(
+    cnn.graph[1].nodes[0].incoming.map((e) => e.a.j),
+    [0, 1, 3, 4],
+  );
+  const m = build(models[2]);
+  assert.equal(m.count, 270);
+  assert.equal(m.edges.length, 2176);
+  const scores = forward(m, models[2].sample).at(-1);
+  assert.equal(scores.indexOf(Math.max(...scores)), 3);
+});
+test("invalid shape and unsupported operations are rejected", () => {
+  for (const layers of [
+    [{ type: "lstm" }],
+    [{ type: "add", from: 0 }],
+    [{ type: "dense", weight: [[1]], activation: "unsupported" }],
+  ]) {
+    assert.throws(() => build({ shape: [1], layers }));
+  }
+});
+if (process.env.PYTORCH_TEST)
+  test("compare every layer to PyTorch CPU in double precision", () => {
+    const reference = JSON.parse(
+      execFileSync("python", [
+        "-c",
+        `
+import json,torch
+import torch.nn.functional as F
+from export_model import convert
+results=[]
+for spec in json.load(open('models.json')):
+ t=lambda x:torch.tensor(x,dtype=torch.float64)
+ x=t(spec['sample']).reshape(1,*spec['shape'])
+ layers=[x.flatten().tolist()]
+ for s in spec['layers']:
+  if s['type']=='conv2d':
+   x=F.conv2d(x,t(s['weight']),t(s['bias']),s['stride'],s['padding'],s['dilation'])
+  elif s['type']=='dense':
+   x=F.linear(x.flatten(1),t(s['weight']),t(s['bias']))
+  else:
+   x=F.max_pool2d(x,s['kernel'],s['stride'])
+  if 'activation' in s:
+   x=torch.softmax(x,1) if s['activation']=='softmax' else getattr(torch,s['activation'])(x)
+  layers.append(x.flatten().tolist())
+ results.append(layers)
+print(json.dumps(results))
+`,
+      ]),
+    );
+    models.forEach((spec, i) =>
+      forward(build(spec), spec.sample).forEach((layer, j) => {
+        assert.equal(layer.length, reference[i][j].length);
+        layer.forEach((v, k) =>
+          assert.ok(Math.abs(v - reference[i][j][k]) < 1e-10),
+        );
+      }),
+    );
+  });

@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FMRI for Deep Neural Networks</title>
+    <meta name="theme-color" content="#f8fbff" />
+    <style>
+      :root {
+        font:
+          14px/1.4 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Arial,
+          sans-serif;
+        color: #142744;
+        --muted: #647995;
+        --blue: #1764ee;
+        --line: #dce5f1;
+        --shadow: 0 2px 5px #1b427707, 0 6px 22px #1b427706;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
+        background: #f7faff;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      header,
+      footer,
+      .row,
+      .controls,
+      .pad,
+      .mode,
+      .zoom,
+      button,
+      .inputbar,
+      label,
+      .hint,
+      .legend,
+      .group,
+      .count {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      header,
+      footer {
+        background: white;
+        padding: 0 3vw;
+        flex: none;
+        z-index: 2;
+      }
+      header {
+        height: 74px;
+        border-bottom: 1px solid var(--line);
+        gap: 14px;
+      }
+      h1 {
+        font-weight: 720;
+        font-size: 23px;
+        letter-spacing: -0.8px;
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        white-space: nowrap;
+      }
+      h1 span {
+        font-size: 16px;
+        letter-spacing: -0.4px;
+        font-weight: 500;
+        color: #4f6481;
+      }
+      .icon {
+        display: block;
+        width: 18px;
+        height: 18px;
+        flex-shrink: 0;
+      }
+      .logo {
+        width: 38px;
+        height: 38px;
+      }
+      .push {
+        flex: 1;
+      }
+      button,
+      select,
+      input,
+      textarea {
+        font: inherit;
+        color: inherit;
+        min-width: 0;
+      }
+      button,
+      select {
+        cursor: pointer;
+        background: white;
+        border: 1px solid var(--line);
+        padding: 9px 14px;
+        border-radius: 9px;
+        font-weight: 550;
+        justify-content: center;
+        white-space: nowrap;
+      }
+      button:hover,
+      select:hover {
+        background: #eff6ff;
+        color: #1054ca;
+      }
+      button:active {
+        transform: scale(0.98);
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible {
+        outline: 2px solid #5596ff;
+        outline-offset: 2px;
+      }
+      select {
+        appearance: none;
+        padding-right: 36px;
+        max-width: 235px;
+        text-overflow: ellipsis;
+      }
+      .pick {
+        display: flex;
+        align-items: center;
+        position: relative;
+        min-width: 0;
+      }
+      .pick > .icon {
+        position: absolute;
+        right: 11px;
+        width: 15px;
+        pointer-events: none;
+      }
+      .mode {
+        gap: 0;
+      }
+      .mode svg:first-child {
+        position: absolute;
+        left: 12px;
+        pointer-events: none;
+        color: #4b6281;
+      }
+      .mode select {
+        padding-left: 39px;
+      }
+      #load {
+        color: #165ccf;
+        border-color: #ccdbf6;
+      }
+      .primary {
+        background: var(--blue);
+        color: white;
+        border-color: var(--blue);
+        box-shadow: 0 3px 6px #145bee17;
+      }
+      .primary:hover {
+        background: #084fd5;
+        color: white;
+      }
+      main {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        background: radial-gradient(#d7e2f0 0.9px, transparent 1px) 0 0 / 21px
+          21px;
+      }
+      #canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        touch-action: none;
+        cursor: grab;
+      }
+      #canvas.grabbing {
+        cursor: grabbing;
+      }
+      #top,
+      #bottom {
+        display: flex;
+        align-items: center;
+        position: absolute;
+        left: 3vw;
+        right: 3vw;
+        gap: 16px;
+        pointer-events: none;
+      }
+      #top {
+        top: 24px;
+        justify-content: space-between;
+      }
+      #bottom {
+        bottom: 22px;
+      }
+      #top > *,
+      #bottom > * {
+        pointer-events: auto;
+      }
+      #bottom .push {
+        pointer-events: none;
+      }
+      .inputbar,
+      .zoom,
+      .legend,
+      .hint,
+      .count {
+        background: white;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        box-shadow: var(--shadow);
+      }
+      .inputbar {
+        padding: 8px;
+        gap: 14px;
+      }
+      .inputbar strong {
+        margin-left: 8px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      #inline {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      #inline label {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        gap: 6px;
+        padding: 7px 9px;
+        font-size: 13px;
+        background: #f7faff;
+      }
+      #inline span {
+        color: var(--muted);
+        font-style: italic;
+        font-size: 14px;
+      }
+      #inline input {
+        width: 48px;
+        text-align: right;
+        font-family: ui-monospace, monospace;
+        border: 0;
+        background: none;
+        padding: 0;
+        appearance: textfield;
+      }
+      #inline input::-webkit-inner-spin-button {
+        display: none;
+      }
+      #inline label:focus-within {
+        outline: 2px solid #81affc;
+      }
+      #inline input:focus {
+        outline: none;
+      }
+      #mini {
+        width: 30px;
+        height: 30px;
+        image-rendering: pixelated;
+        border-radius: 4px;
+      }
+      .legend {
+        padding: 11px 16px;
+        gap: 12px;
+        font-size: 13px;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
+      .legend strong {
+        font-weight: 550;
+      }
+      .legend small,
+      .count,
+      .hint,
+      .sub {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .ramp {
+        width: 104px;
+        height: 9px;
+        background: linear-gradient(
+          90deg,
+          #d7efff,
+          #8bcbff,
+          #439afa,
+          #1763e9,
+          #07349f
+        );
+        border-radius: 10px;
+      }
+      .zoom {
+        gap: 2px;
+        padding: 4px;
+        border-radius: 10px;
+      }
+      .zoom button,
+      .controls button:not(.primary),
+      .plain {
+        padding: 8px;
+        border: 0;
+        color: #38516e;
+        background: transparent;
+      }
+      .zoom button:hover,
+      .plain:hover,
+      .controls button:not(.primary):hover {
+        background: #e9f2ff;
+        color: var(--blue);
+      }
+      .zoom #percent {
+        font-variant-numeric: tabular-nums;
+        width: 64px;
+        font-size: 13px;
+      }
+      .divider {
+        height: 20px;
+        width: 1px;
+        background: var(--line);
+        margin: 0 4px;
+      }
+      .hint {
+        position: absolute;
+        left: 50%;
+        transform: translateX(-50%);
+        white-space: nowrap;
+        background: #f7faffdd;
+        border: 0;
+        box-shadow: none;
+        gap: 7px;
+        padding: 6px;
+      }
+      .count {
+        padding: 10px 13px;
+        border-radius: 9px;
+        gap: 7px;
+      }
+      .count b {
+        color: #213e65;
+        font-weight: 650;
+      }
+      #inspect {
+        position: absolute;
+        top: 103px;
+        right: 3vw;
+        width: 254px;
+        max-width: 90%;
+        padding: 15px 17px;
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        box-shadow: 0 10px 38px #162a5621;
+        max-height: 58%;
+        overflow: auto;
+      }
+      #inspect .row {
+        justify-content: space-between;
+        margin-bottom: 8px;
+        gap: 6px;
+      }
+      #inspect .row:last-child {
+        margin-bottom: 0;
+      }
+      #inspect span {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      #inspect strong {
+        font-size: 14px;
+      }
+      #inspect code {
+        overflow-wrap: anywhere;
+        font-size: 12px;
+      }
+      footer {
+        height: 102px;
+        border-top: 1px solid var(--line);
+        gap: 28px;
+      }
+      .controls {
+        gap: 5px;
+      }
+      #play {
+        height: 48px;
+        width: 48px;
+        border-radius: 50%;
+        padding: 0;
+      }
+      #play svg {
+        width: 21px;
+        height: 21px;
+      }
+      #prev,
+      #next,
+      #restart {
+        width: 36px;
+        height: 36px;
+      }
+      .timeline {
+        flex: 1;
+        min-width: 0;
+      }
+      .timeline .row {
+        font-size: 13px;
+        font-weight: 550;
+        gap: 12px;
+      }
+      #stage {
+        color: #395373;
+        white-space: nowrap;
+      }
+      #step {
+        font-size: 12px;
+        color: var(--muted);
+        white-space: nowrap;
+        font-weight: 450;
+      }
+      #slider {
+        display: block;
+        appearance: none;
+        width: 100%;
+        height: 6px;
+        cursor: pointer;
+        border-radius: 7px;
+        background: #e5eef8;
+        margin: 15px 0 8px;
+      }
+      #slider::-webkit-slider-thumb {
+        appearance: none;
+        width: 17px;
+        height: 17px;
+        border: 3px solid white;
+        box-shadow:
+          0 0 0 1px #2271f0,
+          0 1px 5px #1137703a;
+        border-radius: 50%;
+        background: var(--blue);
+      }
+      #slider::-moz-range-thumb {
+        background: var(--blue);
+        border-radius: 50%;
+        border: 3px solid white;
+        box-shadow: 0 0 0 1px #2271f0;
+      }
+      #speed {
+        font-size: 13px;
+      }
+      #notice {
+        position: absolute;
+        bottom: 78px;
+        max-width: 90%;
+        left: 50%;
+        transform: translateX(-50%);
+        background: #132e54;
+        color: white;
+        box-shadow: var(--shadow);
+        border-radius: 9px;
+        padding: 12px 18px;
+        line-height: 1.6;
+        z-index: 5;
+      }
+      dialog {
+        max-width: 94vw;
+        width: 475px;
+        border-radius: 17px;
+        border: 1px solid var(--line);
+        padding: 23px;
+        color: inherit;
+        box-shadow: 0 14px 60px #162d5736;
+      }
+      dialog::backdrop {
+        background: #12294759;
+        backdrop-filter: blur(3px);
+      }
+      dialog h2 {
+        font-size: 19px;
+        letter-spacing: -0.5px;
+      }
+      dialog p {
+        margin: 10px 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      textarea {
+        width: 100%;
+        border: 1px solid var(--line);
+        padding: 10px;
+        border-radius: 10px;
+        font: 13px/1.6 monospace;
+        resize: vertical;
+      }
+      #drawing {
+        display: block;
+        width: min(31vh, 250px);
+        aspect-ratio: 1;
+        margin: 16px auto;
+        border: 1px solid var(--line);
+        image-rendering: pixelated;
+        touch-action: none;
+        cursor: crosshair;
+        border-radius: 8px;
+      }
+      dialog .row {
+        flex-wrap: wrap;
+      }
+      #dialogError {
+        color: #b13b38;
+      }
+      @media (max-width: 980px) {
+        .legend {
+          gap: 7px;
+          padding: 10px;
+        }
+        .legend strong {
+          display: none;
+        }
+        .hint {
+          display: none;
+        }
+        .ramp {
+          width: 78px;
+        }
+        footer {
+          gap: 15px;
+        }
+        h1 span {
+          font-size: 14px;
+        }
+      }
+      @media (max-width: 780px) {
+        header {
+          padding: 9px 3vw;
+          min-height: 64px;
+          height: auto;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        h1 {
+          font-size: 20px;
+        }
+        h1 span {
+          display: none;
+        }
+        .logo {
+          width: 32px;
+          height: 32px;
+        }
+        .mode select {
+          max-width: 41vw;
+          padding-left: 10px;
+          font-size: 12px;
+        }
+        .mode svg:first-child {
+          display: none;
+        }
+        #load {
+          font-size: 12px;
+          gap: 6px;
+          padding-inline: 10px;
+        }
+        .inputbar {
+          gap: 7px;
+          padding: 6px;
+        }
+        .inputbar strong {
+          display: none;
+        }
+        #inline {
+          gap: 5px;
+        }
+        #inline label {
+          padding: 7px 6px;
+          gap: 4px;
+        }
+        #inline input {
+          width: 42px;
+        }
+        .legend {
+          padding: 8px;
+          font-size: 11px;
+        }
+        #top {
+          top: 12px;
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+        #bottom {
+          bottom: 12px;
+        }
+        .count {
+          gap: 4px;
+          padding: 8px;
+          font-size: 11px;
+        }
+        .zoom button {
+          padding: 6px;
+        }
+        .zoom #percent {
+          width: 50px;
+        }
+        .zoom {
+          padding: 3px;
+        }
+        .controls {
+          gap: 1px;
+        }
+        footer {
+          position: relative;
+          height: 120px;
+          justify-content: center;
+          align-items: end;
+          padding-bottom: 10px;
+        }
+        .timeline {
+          position: absolute;
+          top: 10px;
+          left: 5vw;
+          right: 5vw;
+        }
+        #play {
+          width: 40px;
+          height: 40px;
+        }
+        #inspect {
+          top: 106px;
+        }
+        .timeline .row {
+          font-size: 12px;
+        }
+        .inputbar button {
+          padding: 8px 10px;
+        }
+      }
+      @media (max-width: 580px) {
+        .legend {
+          margin-left: auto;
+          border: 0;
+          box-shadow: none;
+          background: #f7faffdd;
+          padding: 5px 0;
+        }
+        .legend strong {
+          display: block;
+        }
+        #top {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .inputbar {
+          justify-content: space-between;
+        }
+        #run {
+          font-size: 13px;
+        }
+        .zoom .divider {
+          margin: 0;
+        }
+        .count {
+          max-width: 42vw;
+          flex-wrap: wrap;
+          justify-content: center;
+        }
+        .count span {
+          display: none;
+        }
+        #load span {
+          display: none;
+        }
+        .mode select {
+          max-width: 48vw;
+        }
+        #bottom {
+          gap: 2px;
+        }
+      }
+      @media (max-height: 550px) {
+        header {
+          height: 50px;
+          min-height: 50px;
+        }
+        footer {
+          height: 68px;
+          position: static;
+          align-items: center;
+          padding-block: 0;
+        }
+        .timeline {
+          position: static;
+        }
+        #top {
+          top: 5px;
+        }
+        #bottom {
+          bottom: 5px;
+        }
+        .hint {
+          display: none;
+        }
+        .legend {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <svg class="logo" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <rect width="40" height="40" rx="12" fill="#1764EE" />
+        <path
+          d="M7 20h5l3-8 5 17 5-20 3 11h5"
+          stroke="white"
+          stroke-width="2.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+        <circle cx="15" cy="12" r="2.2" fill="white" />
+        <circle cx="25" cy="9" r="2.2" fill="white" />
+      </svg>
+      <h1>FMRI <span>for Deep Neural Networks</span></h1>
+      <div class="push"></div>
+      <div class="pick mode">
+        <i data-i="nodes"></i
+        ><select id="models" aria-label="Model"></select
+        ><i data-i="down"></i>
+      </div>
+      <button id="load" title="Load network JSON" aria-label="Load model">
+        <i data-i="load"></i><span>Load model</span>
+      </button>
+      <input type="file" accept=".json,application/json" hidden id="file" />
+    </header>
+    <main id="space">
+      <canvas
+        id="canvas"
+        aria-label="Neural network. Drag to pan or scroll to zoom. Click a neuron to inspect its connections."
+      ></canvas>
+      <div id="top">
+        <form id="inputs" class="inputbar">
+          <strong>Input</strong>
+          <div id="inline"></div>
+          <button class="primary" id="run"><i data-i="run"></i>Run</button>
+        </form>
+        <div
+          class="legend"
+          title="Absolute activation divided by the largest absolute value in this layer. White neurons have not fired yet."
+        >
+          <strong>Activation strength</strong><small>Low</small>
+          <div class="ramp"></div>
+          <small>High</small>
+        </div>
+      </div>
+      <div id="bottom">
+        <div class="zoom">
+          <button id="minus" aria-label="Zoom out" title="Zoom out">
+            <i data-i="minus"></i></button
+          ><button id="percent" title="Reset zoom">100%</button
+          ><button id="plus" aria-label="Zoom in" title="Zoom in">
+            <i data-i="plus"></i>
+          </button>
+          <div class="divider"></div>
+          <button id="fit" title="Fit network" aria-label="Fit network">
+            <i data-i="fit"></i>
+          </button>
+        </div>
+        <div class="push"></div>
+        <div class="hint">
+          <i data-i="drag"></i>Drag to pan &nbsp;·&nbsp; Scroll to zoom
+          &nbsp;·&nbsp; Click a neuron to inspect
+        </div>
+        <div class="count" id="count"></div>
+      </div>
+      <div id="inspect" hidden></div>
+      <div id="notice" role="alert" hidden></div>
+    </main>
+    <footer>
+      <div class="controls">
+        <button id="restart" aria-label="Reset to input" title="Reset to input">
+          <i data-i="restart"></i>
+        </button>
+        <button
+          id="prev"
+          aria-label="Previous layer"
+          title="Previous layer (←)"
+        >
+          <i data-i="prev"></i>
+        </button>
+        <button id="play" class="primary" title="Play" aria-label="Play">
+          <i data-i="play"></i>
+        </button>
+        <button id="next" aria-label="Next layer" title="Next layer (→)">
+          <i data-i="next"></i>
+        </button>
+      </div>
+      <div class="timeline">
+        <div class="row">
+          <strong>Forward pass</strong><span class="push"></span
+          ><span id="stage"></span><span id="step"></span>
+        </div>
+        <input
+          id="slider"
+          type="range"
+          min="0"
+          step="0.001"
+          value="0"
+          aria-label="Forward pass progress"
+        />
+      </div>
+      <div class="pick">
+        <select id="speed" aria-label="Playback speed">
+          <option value=".25">0.25×</option>
+          <option value=".5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option></select
+        ><i data-i="down"></i>
+      </div>
+    </footer>
+    <dialog id="edit">
+      <div class="row">
+        <h2>Edit input</h2>
+        <div class="push"></div>
+        <button class="plain" id="close" aria-label="Close">
+          <i data-i="close"></i>
+        </button>
+      </div>
+      <p id="desc"></p>
+      <canvas id="drawing" hidden></canvas>
+      <div class="row">
+        <button id="image">Choose image</button><button id="clear">Clear</button
+        ><button id="sample">Use sample</button>
+      </div>
+      <input type="file" hidden id="picture" accept="image/*" />
+      <p>Values in input order</p>
+      <textarea rows="4" id="numbers" aria-label="Input tensor"></textarea>
+      <p id="dialogError"></p>
+      <div class="row">
+        <div class="push"></div>
+        <button id="apply" class="primary">
+          <i data-i="run"></i>Run forward pass
+        </button>
+      </div>
+    </dialog>
+    <!--SCRIPTS-->
+  </body>
+</html>
