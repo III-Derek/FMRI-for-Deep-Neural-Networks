@@ -277,7 +277,7 @@ function compileCNN(weights, plan) {
     check(p && Number.isInteger(p.index), "Invalid input layer.");
     const [C, H, W] = p.dims;
     let l;
-    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,connect:n=>connections+=n});
+    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,used,connect:n=>connections+=n});
     function spatial(O, [R, S]) {
       const [sy, sx] = pair(s.stride ?? (op === "conv2d" ? 1 : [R, S])),
         [dy, dx] = pair(s.dilation ?? 1),
@@ -358,7 +358,7 @@ function inferCNN(graph, values) {
 }
 
 function compileWeighted(ctx, dense) {
- const {s,p,op,get,col,spatial}=ctx; const [C]=p.dims; let l;
+ const {s,p,op,get,col,spatial,used}=ctx; const [C]=p.dims; let l;
        const weight = get(s.key + ".weight"),
         bias = get(s.key + ".bias", true)?.data;
       const [O, I, R, S] = weight.shape;
