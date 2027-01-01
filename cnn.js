@@ -236,8 +236,8 @@ function compileCNN(weights, plan) {
     const n = sizeOf(dims);
     count += n;
     check(
-      count <= 12000000 && dims.every(positive),
-      "Invalid tensor dimensions or over 12 million activations.",
+      count <= 50000000 && dims.every(positive),
+      "Invalid tensor dimensions or over 50 million activations.",
     );
     const activation = s.activation ?? "linear";
     check(
