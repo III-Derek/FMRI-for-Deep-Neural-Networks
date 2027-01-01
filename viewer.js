@@ -85,7 +85,7 @@ function describe(l) {
         : "")
     );
   return (
-    (net.cnn || l.activation === "linear"
+    (l.op === "conv2d" ? "Conv2D" + (l.activation === "linear" ? "" : " + " + l.activation.toUpperCase()) : net.cnn || l.activation === "linear"
       ? op
       : { relu: "ReLU", sigmoid: "Sigmoid", softmax: "Softmax", tanh: "Tanh" }[
           l.activation
@@ -116,6 +116,7 @@ function layout() {
       cols > 1 ? clamp(400 / rows, 7, 51) : clamp(425 / rows, 38, 110);
     const r = cols > 1 ? pitch * 0.385 : Math.min(36, pitch * 0.335);
     const size = (cols - 1) * pitch + 2 * r;
+    if(layer.op === 'conv2d') left += 120;
     const x = left + size / 2;
     layer.x = x;
     layer.r = r;
@@ -192,6 +193,46 @@ function activationRGB(t) {
 function activationColor(t, a=1) {
   return "rgba("+activationRGB(t).join(",")+","+a+")";
 }
+
+ // Kernel weights are parameters, not activations; normalize separately per bank.
+function kernelBank(l) {
+  if(l.op !== "conv2d") return null;
+  if(net.cnn) {
+    const p=net.graph[l.parents[0]];
+    return {O:l.dims[0],C:p.dims[0],R:l.R,S:l.S,weights:l.weight};
+  }
+  const w=net.spec.layers[l.index-1].weight;
+  return {O:w.length,C:w[0].length,R:w[0][0].length,S:w[0][0][0].length,weights:w.flat(3)};
+}
+function drawKernelBank(l) {
+  const k=kernelBank(l);
+  if(!k) return;
+  const {O,C,R,S,weights}=k;
+  const p=net.graph[net.cnn?l.parents[0]:l.index-1];
+  const x=(p.x+p.width/2+l.x-l.width/2)/2;
+  const count=Math.min(O*C,16), cols=Math.min(4,Math.ceil(Math.sqrt(count))), rows=Math.ceil(count/cols);
+  const cell=Math.min(18, 150/(cols*(S+1)), 210/(rows*(R+1)));
+  const pitchX=(S+1)*cell,pitchY=(R+1)*cell+12;
+  const width=cols*pitchX+16,height=rows*pitchY+54;
+  const top=-height/2;
+  let peak=0; for(const w of weights) peak=Math.max(peak,Math.abs(w));
+  ctx.save();
+  ctx.fillStyle="#f8fbff";ctx.strokeStyle="#b9cce2";ctx.lineWidth=1;
+  ctx.fillRect(x-width/2,top,width,height);ctx.strokeRect(x-width/2,top,width,height);
+  textAt("Conv2d kernels",x,top+13,13,"#243f62",650);
+  textAt(O+" × "+C+" × "+R+" × "+S,x,top+28,10,"#617896");
+  for(let n=0;n<count;n++){
+    const ox=x-cols*pitchX/2+(n%cols)*pitchX+cell/2,oy=top+38+Math.floor(n/cols)*pitchY;
+    for(let i=0;i<R;i++)for(let j=0;j<S;j++){
+      ctx.fillStyle=activationColor(signedLevel(weights[(n*R+i)*S+j],peak));
+      ctx.fillRect(ox+j*cell,oy+i*cell,Math.max(.5,cell-.7),Math.max(.5,cell-.7));
+    }
+    textAt("F"+(Math.floor(n/C)+1)+" C"+(n%C+1),ox+S*cell/2,oy+R*cell+6,9,"#617896");
+  }
+  if(count<O*C)textAt("Showing "+count+" of "+O*C,x,top+height-8,10,"#617896");
+  ctx.restore();
+}
+
 function textAt(str, x, y, size, color, bold = 500) {
   ctx.fillStyle = color;
   ctx.font =
@@ -310,6 +351,7 @@ function draw() {
     if (net.edges.length <= 20000)
       for (const e of net.edges) edge(e, false, !!focus);
     for (const e of links) edge(e, true, false);
+    for (const l of net.graph) drawKernelBank(l);
     const y = box.top + 27;
     for (const l of net.graph) {
       const i = l.index,

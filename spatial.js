@@ -16,6 +16,7 @@ function layoutCNN() {
     const gutter = spatial ? Math.max(1, Math.floor(w * 0.08)) : 0;
     const cols = nc * (across + gutter) - gutter,
       lines = Math.ceil(C / nc) * (rows + gutter) - gutter;
+    if(l.op === 'conv2d') left += 120;
     const pitch = Math.min(208 / cols, 420 / lines, spatial ? 46 : 76);
     const width = cols * pitch,
       height = lines * pitch,
@@ -293,6 +294,7 @@ function drawCNN() {
         }
     }
   }
+  for(const l of net.graph) drawKernelBank(l);
   if (focus) {
     ctx.save();
     const edges = focus.incoming.concat(focus.outgoing);
