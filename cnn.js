@@ -5,10 +5,6 @@ function planFor({ weights: w, manifest }, fileName) {
     (k) => k.endsWith(".weight") && w.get(k).shape.length >= 2,
   );
   const first = w.get(param[0]);
-  check(
-    first?.shape.length === 4,
-    "Expected a CNN with a Conv2d weight as the first trained layer.",
-  );
   if (manifest) {
     check(
       manifest.version === 1 &&
@@ -18,6 +14,22 @@ function planFor({ weights: w, manifest }, fileName) {
     );
     return { mode: "Saved architecture", plan: manifest };
   }
+  const packed = keys.find(k => /(^|\.)in_proj_weight$/.test(k));
+  if (packed) {
+    const prefix = packed.slice(0, -"in_proj_weight".length);
+    const key = prefix.replace(/\.$/, "");
+    const E = w.get(packed).shape[1];
+    const fields = ["in_proj_weight", "in_proj_bias", "out_proj.weight", "out_proj.bias"];
+    check(positive(E) && keys.every(k => k.startsWith(prefix) && fields.includes(k.slice(prefix.length))),
+      "For a larger network, include an fmri_json architecture or export one attention module.");
+    return { mode: "PyTorch self-attention", plan: {
+      shape: [4, E], layers: [{ type: "multihead_attention", key, causal: false }],
+    } };
+  }
+  check(
+    first?.shape.length === 4,
+    "Expected a CNN with a Conv2d weight as the first trained layer.",
+  );
   if (
     w.has("layer1.0.conv1.weight") &&
     w.has("layer4.0.conv2.weight") &&
@@ -201,13 +213,11 @@ function planFor({ weights: w, manifest }, fileName) {
 function compileCNN(weights, plan) {
   const { shape, layers } = plan;
   check(
-    Array.isArray(shape) &&
-      shape.length === 3 &&
-      shape.every(positive) &&
-      [1, 3].includes(shape[0]) &&
-      shape[1] <= 1024 &&
-      shape[2] <= 1024,
-    "Use a 1 or 3 channel image up to 1024 × 1024.",
+    Array.isArray(shape) && shape.every(positive) && (
+      (shape.length === 2 && shape.every(n => n <= 4096)) ||
+      (shape.length === 3 && [1, 3].includes(shape[0]) &&
+        shape[1] <= 1024 && shape[2] <= 1024)),
+    "Use [tokens, features] up to 4096 × 4096 or a 1 or 3 channel image up to 1024 × 1024.",
   );
   check(
     Array.isArray(layers) && layers.length && layers.length <= 256,
@@ -263,7 +273,8 @@ function compileCNN(weights, plan) {
     graph.push(l);
     return l;
   }
-  col(shape, "input");
+  // Plans refer to logical outputs even when an operation emits intermediate stages.
+  const outputs = [col(shape, "input")];
   for (const s of layers) {
     check(
       s &&
@@ -273,11 +284,15 @@ function compileCNN(weights, plan) {
       "Invalid layer or weight name.",
     );
     const op = s.type,
-      p = graph[s.source ?? graph.length - 1];
+      p = outputs[s.source ?? outputs.length - 1];
     check(p && Number.isInteger(p.index), "Invalid input layer.");
     const [C, H, W] = p.dims;
-    let l;
-    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,used,connect:n=>connections+=n});
+    const start = graph.length;
+    const { compileTensor } = getOperation(op);
+    check(compileTensor, "Unsupported tensor operation " + op);
+    const result = compileTensor({s, p, op, get, col, spatial, graph, outputs, pair, used,
+      connect: n => connections += n});
+    outputs.push(result);
     function spatial(O, [R, S]) {
       const [sy, sx] = pair(s.stride ?? (op === "conv2d" ? 1 : [R, S])),
         [dy, dx] = pair(s.dilation ?? 1),
@@ -314,8 +329,11 @@ function compileCNN(weights, plan) {
       );
       return dst;
     }
-    l.parents.unshift(p.index);
-    for (const i of l.parents) graph[i].children.push(l.index);
+    for (let i = start; i < graph.length; i++) {
+      const l = graph[i];
+      l.parents.unshift(i === start ? p.index : i - 1);
+      for (const parent of l.parents) graph[parent].children.push(i);
+    }
     check(connections <= 15e9, "Model exceeds the browser compute limit.");
   }
   for (const k of weights.keys())
@@ -409,8 +427,8 @@ function compileWeighted(ctx, dense) {
  return l;
 }
 function compileAddTensor(ctx) {
- const {s,p,op,graph,col}=ctx; let l;
-       const q = graph[s.from];
+ const {s,p,op,outputs,col}=ctx; let l;
+       const q = outputs[s.from];
       check(
         q && q !== p && q.dims.join() === p.dims.join(),
         "Residual shapes do not match.",

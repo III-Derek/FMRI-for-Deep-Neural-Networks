@@ -65,6 +65,8 @@ function title(i) {
   return i === 0 ? "Input layer" : i === end() ? "Output layer" : "Hidden " + i;
 }
 function describe(l) {
+  if (l.attention) return attentionCaption(l);
+  if (l.dims.length === 2) return l.dims[0] + " tokens × " + l.dims[1] + " features";
   const op = {
     conv2d: "Conv2D",
     avgpool2d: "Avg pool",
@@ -452,7 +454,8 @@ function inspect() {
     titleEl = document.createElement("strong"),
     close = document.createElement("button");
   row.className = "row";
-  titleEl.textContent = v.kernel ? "Kernel weight" : title(i) + " · #" + (v.j + 1);
+  titleEl.textContent = v.kernel ? "Kernel weight" :
+    l.attention ? l.key : title(i) + " · #" + (v.j + 1);
   close.className = "plain";
   close.innerHTML = icon("close");
   close.ariaLabel = "Close inspector";
@@ -470,24 +473,31 @@ function inspect() {
     line("Row, column", [v.row + 1, v.col + 1].join(", "));
     return;
   }
-  line(
-    "Activation",
-    progress >= i && (!net.cnn || net.ready) ? fmt(v.value) : "Pending",
-  );
-  if (net.cnn && i) line("Layer", l.key);
-  if (l.bn) line("Batch norm", "Inference");
-  line(
-    "Operation",
-    l.op + (l.activation === "linear" ? "" : " / " + l.activation),
-  );
-  if (l.dims.length === 3) {
-    const [, h, w] = l.dims;
+  if (l.attention) {
+    inspectAttention(v, line, panel, net.ready && progress >= i);
+    if (l.op === "mha_scores" || l.op === "mha_mix") return;
+  } else {
     line(
-      "Channel, row, col",
-      [Math.floor(v.j / h / w), Math.floor(v.j / w) % h, v.j % w].join(", "),
+      "Activation",
+      progress >= i && (!net.cnn || net.ready) ? fmt(v.value) : "Pending",
     );
+    if (net.cnn && i) line("Layer", l.key);
+    if (l.bn) line("Batch norm", "Inference");
+    line(
+      "Operation",
+      l.op + (l.activation === "linear" ? "" : " / " + l.activation),
+    );
+    if (l.dims.length === 3) {
+      const [, h, w] = l.dims;
+      line(
+        "Channel, row, col",
+        [Math.floor(v.j / h / w), Math.floor(v.j / w) % h, v.j % w].join(", "),
+      );
+    }
+    if (["dense", "conv2d"].includes(l.op)) line("Bias", fmt(v.bias));
+    if (l.dims.length === 2)
+      line("Token, feature", [Math.floor(v.j / l.dims[1]) + 1, v.j % l.dims[1] + 1].join(", "));
   }
-  if (["dense", "conv2d"].includes(l.op)) line("Bias", fmt(v.bias));
   line("Incoming", v.incoming.length);
   line("Outgoing", v.outgoing.length);
   if (i && v.incoming.length) {
@@ -514,7 +524,7 @@ function inspect() {
 }
 function play(on) {
   if (on && net.cnn && !net.ready) {
-    notice("Upload an image or edit the input before playing.");
+    notice(net.spec.shape.length === 2 ? "Enter embeddings and press Run." : "Upload an image or edit the input before playing.");
     return;
   }
   cancelAnimationFrame(frame);
@@ -753,7 +763,12 @@ function draftValues(values) {
       ? ""
       : Array.from(draft, (x) => Number(x.toPrecision(8))).join(", ");
   $("numbers").placeholder =
-    "Image ready. Paste " + draft.length + " numbers here to replace it.";
+    "Input ready. Paste " + draft.length + " numbers here to replace it.";
+  if (net.spec.shape.length === 2 && draft.length <= 16384) {
+    const [tokens, width] = net.spec.shape;
+    $("numbers").value = Array.from({length: tokens}, (_, i) =>
+      Array.from(draft.slice(i * width, (i + 1) * width)).join(", ")).join("\n");
+  }
   if (isImage()) bitmap(pad, draft);
   $("dialogError").textContent = "";
 }
@@ -781,7 +796,9 @@ function openEditor() {
     "]. " +
     (isImage()
       ? "Draw in white or load a cropped image. Pixel values range from 0 to 1 in channel-first order."
-      : "Paste " + net.inputSize + " numbers or a JSON array.");
+      : net.spec.shape.length === 2
+        ? "Enter one row per token, with " + net.spec.shape[1] + " features per row. You can also paste a JSON matrix."
+        : "Paste " + net.inputSize + " numbers or a JSON array.");
   draftValues(inputs);
   $("edit").showModal();
 }
@@ -871,7 +888,10 @@ function loadModel(index, animate = true) {
   fields();
   resize();
   play(animate);
-  if (net.cnn)
+  if (net.cnn && net.spec.shape.length === 2) {
+    if (net.spec.sample) runCNN(inputs);
+    else openEditor();
+  } else if (net.cnn)
     notice(
       net.spec.sample
         ? "CNN ready. Press Run for the sample or choose Upload image."
@@ -898,9 +918,10 @@ $("file").onchange = async (e) => {
       return;
     }
     check(file.size < 32 * 1024 * 1024, "File exceeds 32 MiB.");
-    const model = JSON.parse(await file.text());
+    let model = JSON.parse(await file.text());
     model.name = String(model.name || file.name);
     delete model.cnn;
+    if (model.state_dict) model = tensorModel(model);
     const i = examples.length;
     examples.push(model);
     $("models").add(new Option(model.name, i));
@@ -916,5 +937,8 @@ $("file").onchange = async (e) => {
     notice("Could not load model. " + err.message);
   }
 };
-loadModel(0, false);
+function startViewer() {
+  const demo = new URLSearchParams(location.search).get("model");
+  loadModel(demo === "attention" ? examples.length - 1 : 0, false);
+}
 window.addEventListener("resize", resize);

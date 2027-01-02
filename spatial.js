@@ -3,21 +3,21 @@ function layoutCNN() {
   const gap = net.graph.length > 8 ? 130 : 184;
   let left = 0;
   for (const l of net.graph) {
-    const n = l.nodes.length,
-      spatial = l.dims.length === 3;
-    const [C, h, w] = spatial
-      ? l.dims
-      : [1, n > 16 ? Math.ceil(Math.sqrt(n * 2)) : n, 1];
-    const nc = spatial
-      ? Math.max(1, Math.ceil(Math.sqrt(((C * h) / w) * 0.45)))
-      : 1;
-    const across = spatial ? w : Math.ceil(n / h);
-    const rows = spatial ? h : Math.ceil(n / across);
-    const gutter = spatial ? Math.max(1, Math.floor(w * 0.08)) : 0;
+    const n = l.nodes.length, vector = l.dims.length === 1;
+    const [C, h, w] = vector
+      ? [1, n > 16 ? Math.ceil(Math.sqrt(n * 2)) : n, 1]
+      : l.dims.length === 2 ? [1, ...l.dims] : l.dims;
+    const grouped = l.attention && l.op !== "multihead_attention";
+    const nc = vector || C === 1 || (grouped && C <= 4) ? 1
+      : Math.min(C, Math.ceil(Math.sqrt(((C * h) / w) * 0.45)));
+    const across = vector ? Math.ceil(n / h) : w;
+    const rows = vector ? Math.ceil(n / across) : h;
+    const gutter = vector ? 0 : grouped ? Math.max(2, Math.ceil(Math.min(w, h) * 0.25))
+      : Math.max(1, Math.floor(w * 0.08));
     const cols = nc * (across + gutter) - gutter,
       lines = Math.ceil(C / nc) * (rows + gutter) - gutter;
     if (l.op === "conv2d") left += 120;
-    const pitch = Math.min(208 / cols, 420 / lines, spatial ? 46 : 76);
+    const pitch = Math.min(208 / cols, 420 / lines, vector ? 76 : 46);
     const width = cols * pitch,
       height = lines * pitch,
       x = left + 104;
@@ -81,6 +81,10 @@ function adjacentCNN(l, j, incoming, visit) {
       const emit = (k, w) => {
         if (w !== 0) visit(incoming ? a : b, k, w);
       };
+      if (b.attention) {
+        adjacentAttention(a, b, j, incoming, emit);
+        continue;
+      }
       if (b.op === "add") {
         emit(j, 1);
         continue;
@@ -164,6 +168,9 @@ function cnnHit(x, y) {
   }
   return null;
 }
+function displayLevel(l, value) {
+  return l.op === "mha_scores" ? value : signedLevel(value, net.peak);
+}
 function atlas(l, on) {
   const cache = on ? "lit" : "unlit";
   if (l[cache]) return l[cache];
@@ -176,13 +183,21 @@ function atlas(l, on) {
   for (let j = 0; j < l.nodes.length; j++) {
     const [x, y] = gridAt(l, j),
       pos = (y * c.width + x) * 4;
-    const rgb = on ? activationRGB(signedLevel(l.values[j], net.peak)) : [241,241,241];
+    const rgb = on ? activationRGB(displayLevel(l, l.values[j])) : [241,241,241];
     for (let k = 0; k < 3; k++) data[pos+k] = rgb[k];
     data[pos + 3] = 255;
   }
   g.putImageData(pixels, 0, 0);
   l[cache] = c;
   return c;
+}
+function drawPointValue(v, level) {
+  const matrix = v.layer.attention || v.layer.dims.length === 2;
+  if (v.r * scale < (matrix ? 12 : 14)) return;
+  const s = Math.abs(v.value) < 10 ? v.value.toFixed(2) : fmt(v.value);
+  textAt(s, v.x, v.y,
+    Math.min(18 / scale, v.r * (matrix ? 0.62 : 0.47), (v.r * 2.8) / s.length),
+    level > 0.55 ? "white" : "#173862", 600);
 }
 function drawCNN() {
   const focus = selected || hover;
@@ -198,11 +213,14 @@ function drawCNN() {
       const skip = p !== i - 1;
       ctx.lineWidth = (tiny ? 0.95 : 1.4) / scale;
       ctx.strokeStyle = done ? "#4089ef" : "#a1b4cc";
+      if (l.attention && drawAttentionPaths(a, l, x1, x2)) continue;
+      const startY = l.op === "mha_mix" && a.op === "mha_qkv"
+        ? a.oy + (2.5 * a.rows + 2 * a.gutter) * a.pitch : 0;
       ctx.beginPath();
-      ctx.moveTo(x1, 0);
+      ctx.moveTo(x1, startY);
       if (skip) {
         const lane = 234 + (p % 3) * 12;
-        ctx.bezierCurveTo(x1 + 44, 0, x1 + 32, lane, x1 + 86, lane);
+        ctx.bezierCurveTo(x1 + 44, startY, x1 + 32, lane, x1 + 86, lane);
         ctx.lineTo(x2 - 86, lane);
         ctx.bezierCurveTo(x2 - 32, lane, x2 - 44, 0, x2, 0);
       } else ctx.lineTo(x2, 0);
@@ -217,15 +235,19 @@ function drawCNN() {
         disc(x1 + (x2 - x1) * (progress - i + 1), 0, 3 / scale, "#1764ee");
     }
     if (cx + scale * (l.x + 150) < 0 || cx + scale * (l.x - 150) > W) continue;
-    const name = l.index === 0 ? "Input" : l.index === end() ? "Output" : l.key;
+    const name = l.index === 0 ? "Input" : l.index === end() && !l.attention ? "Output" : l.key;
+    drawHeadLabels(l);
     const font = Math.min(
       18 / scale,
       Math.max(19, 11 / scale),
       250 / (0.57 * name.length),
     );
-    if (!tiny || active || !i || i === end()) {
+    const compactSequence = tiny && net.spec.shape.length === 2 && scale > 0.18;
+    if (!tiny || compactSequence || active || !i || i === end()) {
       textAt(
-        tiny ? String(i + 1) : name,
+        compactSequence ? (l.op === "mha_qkv" ? "Q K V" :
+          l.op === "mha_mix" ? "Heads" : l.op === "multihead_attention" ? "Output" : name.slice(0, 9))
+          : tiny ? String(i + 1) : name,
         l.x,
         -280,
         tiny ? 10 / scale : font,
@@ -241,7 +263,9 @@ function drawCNN() {
           "#617896",
         );
     }
-    if (l.r * scale < 2.1 || l.width * l.height * scale * scale < 400) {
+    const smallGroup = l.attention && l.nodes.length <= 512;
+    if (smallGroup ? l.r * scale < 1.4 :
+        l.r * scale < 2.1 || l.width * l.height * scale * scale < 400) {
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(atlas(l, done), l.ox, l.oy, l.width, l.height);
       ctx.strokeStyle = active ? "#1764ee" : "#acc4e4";
@@ -257,7 +281,7 @@ function drawCNN() {
           const j = indexAt(l, x, y);
           if (j < 0) continue;
           const v = point(l, j),
-            signed = signedLevel(v.value, net.peak), level = Math.abs(signed);
+            signed = displayLevel(l, v.value), level = Math.abs(signed);
           disc(
             v.x,
             v.y,
@@ -266,18 +290,7 @@ function drawCNN() {
             done ? activationColor(signed) : "#94b1cd",
             Math.min(v.r * 0.09, 1.4 / scale),
           );
-          if (v.r * scale > 14 && done) {
-            const s =
-              Math.abs(v.value) < 10 ? v.value.toFixed(2) : fmt(v.value);
-            textAt(
-              s,
-              v.x,
-              v.y,
-              Math.min(18 / scale, v.r * 0.47, (v.r * 2.7) / s.length),
-              level > 0.55 ? "white" : "#173862",
-              600,
-            );
-          }
+          if (done) drawPointValue(v, level);
           if (
             l.index === end() &&
             l.dims.length === 1 &&
@@ -311,11 +324,13 @@ function drawCNN() {
       focus.y,
       Math.max(focus.r, 3 / scale),
       progress >= focus.layer.index && net.ready
-        ? activationColor(signedLevel(focus.value, net.peak))
+        ? activationColor(displayLevel(focus.layer, focus.value))
         : "white",
       "#103ea8",
       2 / scale,
     );
+    if (progress >= focus.layer.index && net.ready)
+      drawPointValue(focus, Math.abs(displayLevel(focus.layer, focus.value)));
     ctx.restore();
   }
   for (const l of net.graph) drawKernelBank(l);

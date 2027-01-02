@@ -2,7 +2,7 @@
 
 Follow one input through a neural network, one neuron at a time. Neuron circles show scalar activations. The circles under **Kernels** show shared convolution weights. The arrows follow the connections used by the forward pass.
 
-**[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
+**[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models and an editable two-head attention example. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
 
 ## Try it
 
@@ -19,16 +19,44 @@ In **Digit CNN**, the four 3 × 3 groups under **Kernels** line up with their ou
 | Threshold classifier | Three numbers, trained in [0, 1] | Predict whether their sum exceeds 1.5 |
 | Deep spiral | Two coordinates | Classify the arm of a synthetic spiral |
 | Digit CNN | 8 × 8 grayscale | Classify digits 0–9 using convolution and pooling |
+| Multi-head attention | 4 tokens × 4 features | Compare two heads with hand-set projections |
 
-These are small trained demonstrations. The digit example uses the scikit-learn digits dataset. Example outputs are for visualization only.
+The first three examples are trained demonstrations. The digit example uses the scikit-learn digits dataset. Example outputs are for visualization only.
 
 ## What the colors and edges mean
 
-White circles await their turn. Blue intensity shows the absolute activation divided by the largest absolute activation in that layer. An all-zero layer stays pale blue. The signed values are printed inside circles at sufficient zoom. Click a circle for more precision. Compare numerical values across layers because each layer uses its own color scale.
+White circles await their turn. Red and blue show positive and negative values scaled by the largest absolute activation across the forward pass. Attention probabilities have a fixed 0–1 scale. Zoom in for signed values or click a circle for more precision.
 
 **Run** computes a new forward pass in JavaScript. Playback reveals the stored result at an adjustable speed. Timing illustrates dependency order. It does not measure execution latency.
 
 A dense edge represents a nonzero weight. Bias is a property of the destination neuron. A convolutional edge connects one real input location in the receptive field, with the corresponding shared kernel weight. Pooling shows every candidate in a window, including candidates that did not win a maximum. Flattening preserves channel-first order. Activations are fused with their layer. Softmax normalizes the whole output vector, with incoming arrows showing the preceding affine calculation. This is a network wiring diagram, not a gradient or attribution map.
+
+## Multi-head self-attention
+
+[Open the attention example](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/?model=attention) or choose **Multi-head attention** in the model menu. Under **Attention**, each row is a query and each column is a key. Click a circle to see the probability and compare keys for the same query. For more than eight tokens, the inspector lists the eight largest probabilities. In the example, query 1 pays more attention to token 3 than token 2 in the first head. The second head reverses that preference. Edit the input rows and press **Run** to see what changes.
+
+Playback shows the query, key and value projections, then each head's probabilities, weighted values and final output projection. Each head computes `A = softmax(Q Kᵀ / √d)` over keys and returns `A V`. The final projection concatenates heads in order and applies the output weights and optional bias. Hovering a probability traces the corresponding query and key operands. Other keys also affect the softmax denominator.
+
+### Load PyTorch attention
+
+Save `torch.save(attn.state_dict(), "attention.pt")` for a standalone `torch.nn.MultiheadAttention` module. Choose **Load model**, enter the head count used in training, set the token count and select full or causal attention. Paste a matrix with one embedding per row. The raw checkpoint does not specify the number of heads, sequence length or mask.
+
+To include these settings and input embeddings in the checkpoint, use the exporter.
+
+```python
+import torch
+from export_model import export_attention
+
+attn = torch.nn.MultiheadAttention(embed_dim=12, num_heads=3)
+sample = torch.randn(5, 12)
+export_attention(attn, sample, "attention.pth", causal=True)
+```
+
+For JSON, [attention-example.json](attention-example.json) is a complete loadable example. Supply a flat sample, a `shape` of `[tokens, features]`, a list of operations, and a `state_dict` of nested arrays. A `multihead_attention` operation takes `num_heads`, optional `causal` (default false), and optional `key` (module prefix). The packed `in_proj_weight` is [3E, E] in Q/K/V order and `out_proj.weight` is [E, E]. The optional biases are `in_proj_bias` and `out_proj.bias`. E must be divisible by the head count.
+
+The same operation works inside an explicit checkpoint plan. For example, use `{"type":"multihead_attention","key":"attn","num_heads":4}` after a convolution with a channel count divisible by four. Each spatial position becomes a token in row-major order, with channels as features. The output returns to the original image layout. Each attention block counts as one logical operation for `source` and `from` references, including residual connections.
+
+Inference handles a single sequence with shared input to Q, K and V, equal feature widths, and dropout disabled. Cross-attention, padding masks, extra bias tokens and importing entire Transformer checkpoints are outside this operation. Enter embeddings directly or supply them through a preceding layer. The viewer supports up to 4,096 tokens and 4,096 features, subject to the overall activation and compute limits. Attention stores one T × T probability matrix per head.
 
 ## Load CNN weights from PyTorch
 
@@ -50,7 +78,7 @@ from export_model import export_checkpoint
 export_checkpoint(model, [3, 32, 32], "my_cnn.pth", normalization="unit")
 ```
 
-The checkpoint contains `state_dict` and a versioned `fmri_json` string. Supported operations include ungrouped Conv2d, inference BatchNorm, ReLU, tanh, sigmoid, max and average pooling, global average pooling, residual addition, flattening, Linear and vector softmax. The sequential exporter handles a flat chain. Full Python model objects, arbitrary control flow, grouped convolutions and transformers are unsupported.
+The checkpoint contains `state_dict` and a versioned `fmri_json` string. Supported operations include ungrouped Conv2d, inference BatchNorm, ReLU, tanh, sigmoid, max and average pooling, global average pooling, residual addition, flattening, Linear and vector softmax. The sequential exporter handles a flat chain. Full Python model objects, arbitrary control flow, grouped convolutions and full Transformer models are unsupported.
 
 The checkpoint viewer accepts single grayscale or RGB images up to 1024 × 1024, 240 MiB checkpoints, 256 operations, 50 million scalar activations and 15 billion candidate paths. Additional per-layer compute and memory limits apply. Larger models require more browser memory.
 
@@ -105,6 +133,8 @@ The viewer supports one example per pass, up to 512 operations, 50,000 neurons, 
 
 ## Development
 
+[attention.js](attention.js) registers the attention stages and runs in both the viewer and the inference worker. [attention-view.js](attention-view.js) handles matrix labels, tracing, the key inspector, and the JSON tensor adapter.
+
 [checkpoint.js](checkpoint.js) reads PyTorch tensors. [cnn.js](cnn.js) constructs the computation graph and evaluates it. [import.js](import.js) handles review, image preprocessing and worker execution. [spatial.js](spatial.js) draws feature maps and computes incident edges on demand. [categories.js](categories.js) contains the TorchVision ImageNet labels and license.
 
 [engine.js](engine.js) builds the graph and evaluates it. [viewer.js](viewer.js) handles input, rendering and playback. [viewer.html](viewer.html) contains the layout and styles. [models.json](models.json) contains the example weights.
@@ -127,7 +157,7 @@ python build.py
 
 ## Scalar operation registry
 
-Register new scalar graph operations with `registerOperation(name, {build, reduce})`. Built-in dense, add, convolution and pooling use this contract; existing graph and renderer interfaces are unchanged. Large CNN tensor execution and activation/rendering modularization are separate future work.
+Register new scalar graph operations with `registerOperation(name, {build, reduce})`. Built-in dense, add, convolution and pooling use this contract; existing graph and renderer interfaces are unchanged. Tensor operations register compilation and forward functions with `attachTensorOperation`.
 
 ### Shared tensor execution
 Both graph formats use `executeTensorGraph` and shaped contiguous tensor values. CNN compilation and numerical kernels dispatch through the shared operation registry. Scalar edge reducers remain as a compatibility backend (double precision); CNN kernels retain Float32 output and optimized accumulation. Rendering and import interfaces are unchanged.

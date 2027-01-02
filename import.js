@@ -25,12 +25,19 @@ function renderReview() {
   const head = table.insertRow();
   for (const label of editable
     ? ["Layer / weights", "Stride", "Padding", "Activation", "Pool after"]
+    : pending.sequence ? ["Operation", "Dimensions", "Mode"]
     : ["Operation", "Weights or kernel", "Activation"])
     cell(head, label, "th");
 
   for (const [i, s] of plan.layers.entries()) {
     if (editable && !s.key) continue;
     const row = table.insertRow();
+    if (s.type === "multihead_attention") {
+      cell(row, s.key || "Self-attention");
+      cell(row, s.num_heads ? s.num_heads + " heads" : "Set heads above");
+      cell(row, s.causal ? "Causal" : "Full attention");
+      continue;
+    }
     const w = weights.get(s.key + ".weight");
     const name = s.key || s.type,
       shape = w?.shape.join(" × ") ?? (s.kernel ? String(s.kernel) : "—");
@@ -115,36 +122,58 @@ async function reviewCNN(file) {
   $("layerTable").parentElement.hidden = false;
   const state = readPth(await file.arrayBuffer());
   const { plan, mode } = planFor(state, file.name);
-  check(
-    Array.isArray(plan.shape) &&
-      plan.shape.length === 3 &&
-      plan.shape.every(positive) &&
-      [1, 3].includes(plan.shape[0]),
-    "Missing channel-first image shape.",
-  );
-  pending = { plan, mode, weights: state.weights, name: file.name };
-  $("cnnName").textContent =
-    file.name +
-    " · " +
-    plan.shape[0] +
-    " input channel" +
-    (plan.shape[0] === 1 ? "" : "s");
-  $("review").textContent =
-    mode +
-    ". " +
-    (mode.startsWith("Suggested")
-      ? "Weights do not specify the full network. Check the layer order, image size, stride, padding, activations and pooling against your model."
-      : "Verify this matches the model used to train the checkpoint.");
-  $("height").value = plan.shape[1];
-  $("width").value = plan.shape[2];
-  $("normalization").value = plan.normalization || "unit";
-  $("mean").value = (
-    plan.mean || Array(plan.shape[0] === 3 ? 3 : 1).fill(0)
-  ).join(", ");
-  $("std").value = (
-    plan.std || Array(plan.shape[0] === 3 ? 3 : 1).fill(1)
-  ).join(", ");
-  $("normalization").onchange();
+  const sequence = plan.shape?.length === 2;
+  check(Array.isArray(plan.shape) && plan.shape.every(positive) &&
+    (sequence || (plan.shape.length === 3 && [1, 3].includes(plan.shape[0]))),
+    "Missing image or sequence shape.");
+  const standalone = sequence && plan.layers.length === 1 &&
+    plan.layers[0]?.type === "multihead_attention";
+  pending = { plan, mode, weights: state.weights, name: file.name, sequence, standalone };
+  $("modelHeading").textContent = sequence ? "Load sequence weights" : "Load CNN weights";
+  $("confirmCNN").textContent = sequence ? "Load model" : "Load CNN";
+  $("sequenceSettings").hidden = !sequence;
+  $("imageSettings").hidden = sequence;
+  $("customNorm").hidden = true;
+  if (sequence) {
+    $("cnnName").textContent = file.name + " · " + plan.shape[1] + " features per token";
+    $("review").textContent = mode === "PyTorch self-attention"
+      ? "Enter the trained head count and choose the mask. Set the number of input tokens, then paste their embeddings."
+      : "Check the token count and attention settings against your model.";
+    $("tokenCount").value = plan.shape[0];
+    $("headLabel").hidden = $("maskLabel").hidden = !standalone;
+    $("headCount").value = plan.layers[0]?.num_heads ?? "";
+    $("maskType").value = plan.layers[0]?.causal ? "causal" : "full";
+    $("headCount").oninput = $("maskType").onchange = () => {
+      if (!pending?.standalone) return;
+      $("cnnError").textContent = "";
+      plan.layers[0].num_heads = $("headCount").valueAsNumber || undefined;
+      plan.layers[0].causal = $("maskType").value === "causal";
+      renderReview();
+    };
+  } else {
+    $("cnnName").textContent =
+      file.name +
+      " · " +
+      plan.shape[0] +
+      " input channel" +
+      (plan.shape[0] === 1 ? "" : "s");
+    $("review").textContent =
+      mode +
+      ". " +
+      (mode.startsWith("Suggested")
+        ? "Weights do not specify the full network. Check the layer order, image size, stride, padding, activations and pooling against your model."
+        : "Verify this matches the model used to train the checkpoint.");
+    $("height").value = plan.shape[1];
+    $("width").value = plan.shape[2];
+    $("normalization").value = plan.normalization || "unit";
+    $("mean").value = (
+      plan.mean || Array(plan.shape[0] === 3 ? 3 : 1).fill(0)
+    ).join(", ");
+    $("std").value = (
+      plan.std || Array(plan.shape[0] === 3 ? 3 : 1).fill(1)
+    ).join(", ");
+    $("normalization").onchange();
+  }
   $("advanced").open = false;
   $("cnnError").textContent = "";
   renderReview();
@@ -157,6 +186,7 @@ $("cnnDialog").onclose = () => (pending = null);
 $("advanced").ontoggle = () => {
   const useJSON = $("advanced").open;
   $("layerTable").parentElement.hidden = useJSON;
+  $("headLabel").hidden = $("maskLabel").hidden = useJSON || !pending?.standalone;
   if (!pending || useJSON) return;
   try {
     const layers = JSON.parse($("plan").value);
@@ -164,6 +194,11 @@ $("advanced").ontoggle = () => {
       check(Array.isArray(layers), "Expected a JSON list of layers.");
       pending.mode = "Custom";
       pending.plan.layers = layers;
+      pending.standalone = pending.sequence && layers.length === 1 &&
+        layers[0]?.type === "multihead_attention";
+      $("headLabel").hidden = $("maskLabel").hidden = !pending.standalone;
+      $("headCount").value = layers[0]?.num_heads ?? "";
+      $("maskType").value = layers[0]?.causal ? "causal" : "full";
       renderReview();
     }
   } catch (err) {
@@ -192,16 +227,16 @@ function normalization(plan) {
 }
 $("confirmCNN").onclick = () => {
   try {
-    const { weights, mode, name } = pending;
+    const { weights, mode, name, sequence } = pending;
     const plan = {
       ...pending.plan,
-      shape: [
+      shape: sequence ? [$("tokenCount").valueAsNumber, pending.plan.shape[1]] : [
         pending.plan.shape[0],
         $("height").valueAsNumber,
         $("width").valueAsNumber,
       ],
       layers: JSON.parse($("plan").value),
-      normalization: $("normalization").value,
+      normalization: sequence ? "unit" : $("normalization").value,
     };
     const numbers = (id) =>
       $(id)
@@ -209,7 +244,8 @@ $("confirmCNN").onclick = () => {
         .map((x) => Number(x.trim()));
     plan.mean = numbers("mean");
     plan.std = numbers("std");
-    normalization(plan);
+    if (!sequence) normalization(plan);
+    if (sequence && plan.shape[0] !== pending.plan.shape[0]) delete plan.sample;
     const labels =
       plan.labels ??
       (mode.startsWith("TorchVision") &&
@@ -219,7 +255,7 @@ $("confirmCNN").onclick = () => {
     if (plan.sample != null)
       check(
         tensor(plan.sample, [sizeOf(plan.shape)]),
-        "Sample length must match the image dimensions.",
+        "Sample length must match the input dimensions.",
       );
     const next = {
       cnn: true,
@@ -248,7 +284,9 @@ $("confirmCNN").onclick = () => {
 };
 function runCNN(values) {
   const target = net;
-  const [mean, std] = normalization(net.spec.plan);
+  const sequence = net.spec.shape.length === 2;
+  $("busyMsg").textContent = sequence ? "Running sequence…" : "Running CNN…";
+  const [mean, std] = sequence ? [[0], [1]] : normalization(net.spec.plan);
   const stride = net.inputSize / mean.length;
   const normalized = Float32Array.from(values, (x, i) => {
     const c = Math.floor(i / stride);

@@ -116,3 +116,21 @@ def export_checkpoint(model, shape, path="network.pth", *, labels=None,
     plan.update(version=1, normalization=normalization)
     tensors = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
     torch.save(dict(state_dict=tensors, fmri_json=json.dumps(plan, allow_nan=False)), path)
+
+
+def export_attention(module, sample, path="attention.pth", *, causal=False):
+    """Save an eval-mode self-attention example with [tokens, features] input."""
+    if (not isinstance(module, nn.MultiheadAttention)
+            or module.in_proj_weight is None or module.bias_k is not None
+            or module.bias_v is not None or module.add_zero_attn):
+        raise ValueError("Use nn.MultiheadAttention with packed QKV and no extra tokens")
+    if not isinstance(causal, bool):
+        raise ValueError("causal must be a boolean")
+    x = torch.as_tensor(sample).detach().cpu()
+    if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] != module.embed_dim:
+        raise ValueError("Expected a sample shaped [tokens, embed_dim]")
+    plan = dict(version=1, shape=list(x.shape), sample=x.flatten().tolist(),
+                layers=[dict(type="multihead_attention", num_heads=module.num_heads,
+                             causal=causal)])
+    tensors = {k: v.detach().cpu().contiguous() for k, v in module.state_dict().items()}
+    torch.save(dict(state_dict=tensors, fmri_json=json.dumps(plan, allow_nan=False)), path)

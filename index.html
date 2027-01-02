@@ -383,6 +383,29 @@
         color: var(--muted);
         font-size: 13px;
       }
+      #inspect .attention-key {
+        display: grid;
+        grid-template-columns: 36px 1fr 50px;
+        gap: 6px;
+        align-items: center;
+        width: 100%;
+        height: 27px;
+        padding: 0 5px;
+        border: none;
+        border-radius: 6px;
+        color: #476080;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      #inspect .attention-key[aria-pressed=true], #inspect .attention-key:hover {
+        background: #edf5ff;
+        color: var(--blue);
+      }
+      #inspect .attention-key span {
+        height: 6px;
+        border-radius: 5px;
+        background: linear-gradient(90deg, #ef6057 var(--amount), #e3ebf5 var(--amount));
+      }
       #inspect strong {
         font-size: 14px;
       }
@@ -898,7 +921,7 @@
         </form>
         <div
           class="legend"
-          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending. Kernel colors show signed weights scaled separately for each convolution."
+          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending. Attention probabilities use a fixed scale from 0 to 1. Kernel colors show signed weights scaled separately for each convolution."
         >
           <strong>Activation</strong><small>Negative</small>
           <div class="ramp"></div>
@@ -1000,7 +1023,7 @@
     <input type="file" hidden id="uploadImage" accept="image/*" />
     <dialog id="cnnDialog">
       <div class="row">
-        <h2>Load CNN weights</h2>
+        <h2 id="modelHeading">Load CNN weights</h2>
         <div class="push"></div>
         <button class="plain" id="dismiss" aria-label="Close model settings">
           <i data-i="close"></i>
@@ -1008,7 +1031,7 @@
       </div>
       <p id="cnnName"></p>
       <p id="review"></p>
-      <div class="grid">
+      <div id="imageSettings" class="grid">
         <label
           >Height<input id="height" type="number" min="1" max="1024"
         /></label>
@@ -1025,6 +1048,14 @@
           </select></label
         >
       </div>
+      <div id="sequenceSettings" class="grid" hidden>
+        <label>Tokens<input id="tokenCount" type="number" min="1" max="4096" /></label>
+        <label id="headLabel">Heads<input id="headCount" type="number" min="1" max="4096" placeholder="Required" /></label>
+        <label id="maskLabel">Attention mask<select id="maskType">
+          <option value="full">Full attention</option>
+          <option value="causal">Causal</option>
+        </select></label>
+      </div>
       <div id="customNorm" hidden>
         <label>Mean, comma separated<input id="mean" /></label
         ><label>Standard deviation, comma separated<input id="std" /></label>
@@ -1040,7 +1071,7 @@
         <textarea
           id="plan"
           rows="8"
-          aria-label="CNN architecture JSON"
+          aria-label="Model architecture JSON"
         ></textarea>
       </details>
       <p id="cnnError" role="alert"></p>
@@ -1675,10 +1706,6 @@ function planFor({ weights: w, manifest }, fileName) {
     (k) => k.endsWith(".weight") && w.get(k).shape.length >= 2,
   );
   const first = w.get(param[0]);
-  check(
-    first?.shape.length === 4,
-    "Expected a CNN with a Conv2d weight as the first trained layer.",
-  );
   if (manifest) {
     check(
       manifest.version === 1 &&
@@ -1688,6 +1715,22 @@ function planFor({ weights: w, manifest }, fileName) {
     );
     return { mode: "Saved architecture", plan: manifest };
   }
+  const packed = keys.find(k => /(^|\.)in_proj_weight$/.test(k));
+  if (packed) {
+    const prefix = packed.slice(0, -"in_proj_weight".length);
+    const key = prefix.replace(/\.$/, "");
+    const E = w.get(packed).shape[1];
+    const fields = ["in_proj_weight", "in_proj_bias", "out_proj.weight", "out_proj.bias"];
+    check(positive(E) && keys.every(k => k.startsWith(prefix) && fields.includes(k.slice(prefix.length))),
+      "For a larger network, include an fmri_json architecture or export one attention module.");
+    return { mode: "PyTorch self-attention", plan: {
+      shape: [4, E], layers: [{ type: "multihead_attention", key, causal: false }],
+    } };
+  }
+  check(
+    first?.shape.length === 4,
+    "Expected a CNN with a Conv2d weight as the first trained layer.",
+  );
   if (
     w.has("layer1.0.conv1.weight") &&
     w.has("layer4.0.conv2.weight") &&
@@ -1871,13 +1914,11 @@ function planFor({ weights: w, manifest }, fileName) {
 function compileCNN(weights, plan) {
   const { shape, layers } = plan;
   check(
-    Array.isArray(shape) &&
-      shape.length === 3 &&
-      shape.every(positive) &&
-      [1, 3].includes(shape[0]) &&
-      shape[1] <= 1024 &&
-      shape[2] <= 1024,
-    "Use a 1 or 3 channel image up to 1024 × 1024.",
+    Array.isArray(shape) && shape.every(positive) && (
+      (shape.length === 2 && shape.every(n => n <= 4096)) ||
+      (shape.length === 3 && [1, 3].includes(shape[0]) &&
+        shape[1] <= 1024 && shape[2] <= 1024)),
+    "Use [tokens, features] up to 4096 × 4096 or a 1 or 3 channel image up to 1024 × 1024.",
   );
   check(
     Array.isArray(layers) && layers.length && layers.length <= 256,
@@ -1933,7 +1974,8 @@ function compileCNN(weights, plan) {
     graph.push(l);
     return l;
   }
-  col(shape, "input");
+  // Plans refer to logical outputs even when an operation emits intermediate stages.
+  const outputs = [col(shape, "input")];
   for (const s of layers) {
     check(
       s &&
@@ -1943,11 +1985,15 @@ function compileCNN(weights, plan) {
       "Invalid layer or weight name.",
     );
     const op = s.type,
-      p = graph[s.source ?? graph.length - 1];
+      p = outputs[s.source ?? outputs.length - 1];
     check(p && Number.isInteger(p.index), "Invalid input layer.");
     const [C, H, W] = p.dims;
-    let l;
-    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,used,connect:n=>connections+=n});
+    const start = graph.length;
+    const { compileTensor } = getOperation(op);
+    check(compileTensor, "Unsupported tensor operation " + op);
+    const result = compileTensor({s, p, op, get, col, spatial, graph, outputs, pair, used,
+      connect: n => connections += n});
+    outputs.push(result);
     function spatial(O, [R, S]) {
       const [sy, sx] = pair(s.stride ?? (op === "conv2d" ? 1 : [R, S])),
         [dy, dx] = pair(s.dilation ?? 1),
@@ -1984,8 +2030,11 @@ function compileCNN(weights, plan) {
       );
       return dst;
     }
-    l.parents.unshift(p.index);
-    for (const i of l.parents) graph[i].children.push(l.index);
+    for (let i = start; i < graph.length; i++) {
+      const l = graph[i];
+      l.parents.unshift(i === start ? p.index : i - 1);
+      for (const parent of l.parents) graph[parent].children.push(i);
+    }
     check(connections <= 15e9, "Model exceeds the browser compute limit.");
   }
   for (const k of weights.keys())
@@ -2079,8 +2128,8 @@ function compileWeighted(ctx, dense) {
  return l;
 }
 function compileAddTensor(ctx) {
- const {s,p,op,graph,col}=ctx; let l;
-       const q = graph[s.from];
+ const {s,p,op,outputs,col}=ctx; let l;
+       const q = outputs[s.from];
       check(
         q && q !== p && q.dims.join() === p.dims.join(),
         "Residual shapes do not match.",
@@ -2171,26 +2220,131 @@ attachTensorOperation("avgpool2d",c=>compilePoolTensor(c,false),c=>poolTensor(c,
 attachTensorOperation("maxpool2d",c=>compilePoolTensor(c,false),c=>poolTensor(c,true));
 attachTensorOperation("globalavg",c=>compilePoolTensor(c,true),c=>poolTensor(c,false));
 
+// One logical self-attention operation expands into four inspectable trace entries.
+// Sequences are [tokens, embedding]. Images keep CHW storage at both boundaries.
+function compileAttention({ s, p, get, col, connect }) {
+  const image = p.dims.length === 3;
+  check(image || p.dims.length === 2, "Attention needs token embeddings or a feature map.");
+  const [T, E] = image ? [p.dims[1] * p.dims[2], p.dims[0]] : p.dims;
+  const H = s.num_heads;
+  check(positive(H) && E % H === 0, "Head count must be a positive divisor of embedding width " + E + ".");
+  check(T <= 4096 && E <= 4096, "Attention supports at most 4,096 tokens and 4,096 features.");
+  check(s.causal === undefined || typeof s.causal === "boolean", "Use true or false for causal attention.");
+  check(!s.bn, "Batch normalization cannot be fused into attention.");
+  const D = E / H, causal = s.causal ?? false;
+  const pairs = causal ? T * (T + 1) / 2 : T * T;
+  const work = 4 * T * E * E + 2 * E * pairs;
+  check(work < 12e9, "Attention exceeds the browser compute limit. Reduce the token count.");
+  connect(work);
+
+  const prefix = s.key ? s.key + "." : "";
+  function param(name, dims, optional = false) {
+    const t = get(prefix + name, optional);
+    if (!t) return;
+    check(t.shape.join() === dims.join() && t.data.length === sizeOf(dims),
+      prefix + name + " must have shape [" + dims.join(", ") + "].");
+    return t.data;
+  }
+  const attention = { T, E, H, D, causal, image, name: s.key || "Self-attention" };
+  function stage(dims, op, key, activation) {
+    const l = col(dims, op, {key, activation});
+    l.attention = attention;
+    return l;
+  }
+  const qkv = stage([3, T, E], "mha_qkv", "Projections");
+  qkv.weight = param("in_proj_weight", [3 * E, E]);
+  qkv.bias = param("in_proj_bias", [3 * E], true);
+  stage([H, T, T], "mha_scores", "Attention");
+  const mix = stage([H, T, D], "mha_mix", "Head outputs");
+  mix.parents.push(qkv.index); // V also feeds the weighted sum directly.
+  const out = stage(p.dims, "multihead_attention", "Output projection", s.activation);
+  out.weight = param("out_proj.weight", [E, E]);
+  out.bias = param("out_proj.bias", [E], true);
+  return out;
+}
+
+function projectQKV({ l, a, out }) {
+  const { T, E, image } = l.attention;
+  for (let t = 0; t < T; t++)
+    for (let o = 0; o < 3 * E; o++) {
+      let sum = l.bias?.[o] ?? 0;
+      for (let e = 0; e < E; e++)
+        sum += l.weight[o * E + e] * a[image ? e * T + t : t * E + e];
+      out[(Math.floor(o / E) * T + t) * E + o % E] = sum;
+    }
+}
+
+function attentionScores({ l, a, out }) {
+  const { T, E, H, D, causal } = l.attention;
+  const scale = 1 / Math.sqrt(D);
+  for (let h = 0; h < H; h++)
+    for (let q = 0; q < T; q++) {
+      const row = (h * T + q) * T, end = causal ? q + 1 : T;
+      const qi = q * E + h * D;
+      let peak = -Infinity;
+      for (let k = 0; k < end; k++) {
+        const ki = (T + k) * E + h * D;
+        let dot = 0;
+        for (let d = 0; d < D; d++) dot += a[qi + d] * a[ki + d];
+        out[row + k] = dot * scale;
+        peak = Math.max(peak, out[row + k]);
+      }
+      // Normalize over keys within this query and head. Masked entries stay zero.
+      let sum = 0;
+      for (let k = 0; k < end; k++)
+        sum += out[row + k] = Math.exp(out[row + k] - peak);
+      for (let k = 0; k < end; k++) out[row + k] /= sum;
+    }
+}
+
+function mixValues({ l, a, b, out }) {
+  const { T, E, H, D, causal } = l.attention;
+  for (let h = 0; h < H; h++)
+    for (let q = 0; q < T; q++)
+      for (let d = 0; d < D; d++) {
+        let sum = 0;
+        for (let k = 0; k < (causal ? q + 1 : T); k++)
+          sum += a[(h * T + q) * T + k] * b[(2 * T + k) * E + h * D + d];
+        out[(h * T + q) * D + d] = sum;
+      }
+}
+
+function projectHeads({ l, a, out }) {
+  const { T, E, D, image } = l.attention;
+  for (let t = 0; t < T; t++)
+    for (let o = 0; o < E; o++) {
+      let sum = l.bias?.[o] ?? 0;
+      for (let e = 0; e < E; e++)
+        sum += l.weight[o * E + e] * a[(Math.floor(e / D) * T + t) * D + e % D];
+      out[image ? o * T + t : t * E + o] = sum;
+    }
+}
+
+attachTensorOperation("mha_qkv", null, projectQKV);
+attachTensorOperation("mha_scores", null, attentionScores);
+attachTensorOperation("mha_mix", null, mixValues);
+attachTensorOperation("multihead_attention", compileAttention, projectHeads);
+
 // Lay out channels as a grid of maps. One atlas pixel per scalar until circles fit.
 function layoutCNN() {
   const gap = net.graph.length > 8 ? 130 : 184;
   let left = 0;
   for (const l of net.graph) {
-    const n = l.nodes.length,
-      spatial = l.dims.length === 3;
-    const [C, h, w] = spatial
-      ? l.dims
-      : [1, n > 16 ? Math.ceil(Math.sqrt(n * 2)) : n, 1];
-    const nc = spatial
-      ? Math.max(1, Math.ceil(Math.sqrt(((C * h) / w) * 0.45)))
-      : 1;
-    const across = spatial ? w : Math.ceil(n / h);
-    const rows = spatial ? h : Math.ceil(n / across);
-    const gutter = spatial ? Math.max(1, Math.floor(w * 0.08)) : 0;
+    const n = l.nodes.length, vector = l.dims.length === 1;
+    const [C, h, w] = vector
+      ? [1, n > 16 ? Math.ceil(Math.sqrt(n * 2)) : n, 1]
+      : l.dims.length === 2 ? [1, ...l.dims] : l.dims;
+    const grouped = l.attention && l.op !== "multihead_attention";
+    const nc = vector || C === 1 || (grouped && C <= 4) ? 1
+      : Math.min(C, Math.ceil(Math.sqrt(((C * h) / w) * 0.45)));
+    const across = vector ? Math.ceil(n / h) : w;
+    const rows = vector ? Math.ceil(n / across) : h;
+    const gutter = vector ? 0 : grouped ? Math.max(2, Math.ceil(Math.min(w, h) * 0.25))
+      : Math.max(1, Math.floor(w * 0.08));
     const cols = nc * (across + gutter) - gutter,
       lines = Math.ceil(C / nc) * (rows + gutter) - gutter;
     if (l.op === "conv2d") left += 120;
-    const pitch = Math.min(208 / cols, 420 / lines, spatial ? 46 : 76);
+    const pitch = Math.min(208 / cols, 420 / lines, vector ? 76 : 46);
     const width = cols * pitch,
       height = lines * pitch,
       x = left + 104;
@@ -2254,6 +2408,10 @@ function adjacentCNN(l, j, incoming, visit) {
       const emit = (k, w) => {
         if (w !== 0) visit(incoming ? a : b, k, w);
       };
+      if (b.attention) {
+        adjacentAttention(a, b, j, incoming, emit);
+        continue;
+      }
       if (b.op === "add") {
         emit(j, 1);
         continue;
@@ -2337,6 +2495,9 @@ function cnnHit(x, y) {
   }
   return null;
 }
+function displayLevel(l, value) {
+  return l.op === "mha_scores" ? value : signedLevel(value, net.peak);
+}
 function atlas(l, on) {
   const cache = on ? "lit" : "unlit";
   if (l[cache]) return l[cache];
@@ -2349,13 +2510,21 @@ function atlas(l, on) {
   for (let j = 0; j < l.nodes.length; j++) {
     const [x, y] = gridAt(l, j),
       pos = (y * c.width + x) * 4;
-    const rgb = on ? activationRGB(signedLevel(l.values[j], net.peak)) : [241,241,241];
+    const rgb = on ? activationRGB(displayLevel(l, l.values[j])) : [241,241,241];
     for (let k = 0; k < 3; k++) data[pos+k] = rgb[k];
     data[pos + 3] = 255;
   }
   g.putImageData(pixels, 0, 0);
   l[cache] = c;
   return c;
+}
+function drawPointValue(v, level) {
+  const matrix = v.layer.attention || v.layer.dims.length === 2;
+  if (v.r * scale < (matrix ? 12 : 14)) return;
+  const s = Math.abs(v.value) < 10 ? v.value.toFixed(2) : fmt(v.value);
+  textAt(s, v.x, v.y,
+    Math.min(18 / scale, v.r * (matrix ? 0.62 : 0.47), (v.r * 2.8) / s.length),
+    level > 0.55 ? "white" : "#173862", 600);
 }
 function drawCNN() {
   const focus = selected || hover;
@@ -2371,11 +2540,14 @@ function drawCNN() {
       const skip = p !== i - 1;
       ctx.lineWidth = (tiny ? 0.95 : 1.4) / scale;
       ctx.strokeStyle = done ? "#4089ef" : "#a1b4cc";
+      if (l.attention && drawAttentionPaths(a, l, x1, x2)) continue;
+      const startY = l.op === "mha_mix" && a.op === "mha_qkv"
+        ? a.oy + (2.5 * a.rows + 2 * a.gutter) * a.pitch : 0;
       ctx.beginPath();
-      ctx.moveTo(x1, 0);
+      ctx.moveTo(x1, startY);
       if (skip) {
         const lane = 234 + (p % 3) * 12;
-        ctx.bezierCurveTo(x1 + 44, 0, x1 + 32, lane, x1 + 86, lane);
+        ctx.bezierCurveTo(x1 + 44, startY, x1 + 32, lane, x1 + 86, lane);
         ctx.lineTo(x2 - 86, lane);
         ctx.bezierCurveTo(x2 - 32, lane, x2 - 44, 0, x2, 0);
       } else ctx.lineTo(x2, 0);
@@ -2390,15 +2562,19 @@ function drawCNN() {
         disc(x1 + (x2 - x1) * (progress - i + 1), 0, 3 / scale, "#1764ee");
     }
     if (cx + scale * (l.x + 150) < 0 || cx + scale * (l.x - 150) > W) continue;
-    const name = l.index === 0 ? "Input" : l.index === end() ? "Output" : l.key;
+    const name = l.index === 0 ? "Input" : l.index === end() && !l.attention ? "Output" : l.key;
+    drawHeadLabels(l);
     const font = Math.min(
       18 / scale,
       Math.max(19, 11 / scale),
       250 / (0.57 * name.length),
     );
-    if (!tiny || active || !i || i === end()) {
+    const compactSequence = tiny && net.spec.shape.length === 2 && scale > 0.18;
+    if (!tiny || compactSequence || active || !i || i === end()) {
       textAt(
-        tiny ? String(i + 1) : name,
+        compactSequence ? (l.op === "mha_qkv" ? "Q K V" :
+          l.op === "mha_mix" ? "Heads" : l.op === "multihead_attention" ? "Output" : name.slice(0, 9))
+          : tiny ? String(i + 1) : name,
         l.x,
         -280,
         tiny ? 10 / scale : font,
@@ -2414,7 +2590,9 @@ function drawCNN() {
           "#617896",
         );
     }
-    if (l.r * scale < 2.1 || l.width * l.height * scale * scale < 400) {
+    const smallGroup = l.attention && l.nodes.length <= 512;
+    if (smallGroup ? l.r * scale < 1.4 :
+        l.r * scale < 2.1 || l.width * l.height * scale * scale < 400) {
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(atlas(l, done), l.ox, l.oy, l.width, l.height);
       ctx.strokeStyle = active ? "#1764ee" : "#acc4e4";
@@ -2430,7 +2608,7 @@ function drawCNN() {
           const j = indexAt(l, x, y);
           if (j < 0) continue;
           const v = point(l, j),
-            signed = signedLevel(v.value, net.peak), level = Math.abs(signed);
+            signed = displayLevel(l, v.value), level = Math.abs(signed);
           disc(
             v.x,
             v.y,
@@ -2439,18 +2617,7 @@ function drawCNN() {
             done ? activationColor(signed) : "#94b1cd",
             Math.min(v.r * 0.09, 1.4 / scale),
           );
-          if (v.r * scale > 14 && done) {
-            const s =
-              Math.abs(v.value) < 10 ? v.value.toFixed(2) : fmt(v.value);
-            textAt(
-              s,
-              v.x,
-              v.y,
-              Math.min(18 / scale, v.r * 0.47, (v.r * 2.7) / s.length),
-              level > 0.55 ? "white" : "#173862",
-              600,
-            );
-          }
+          if (done) drawPointValue(v, level);
           if (
             l.index === end() &&
             l.dims.length === 1 &&
@@ -2484,11 +2651,13 @@ function drawCNN() {
       focus.y,
       Math.max(focus.r, 3 / scale),
       progress >= focus.layer.index && net.ready
-        ? activationColor(signedLevel(focus.value, net.peak))
+        ? activationColor(displayLevel(focus.layer, focus.value))
         : "white",
       "#103ea8",
       2 / scale,
     );
+    if (progress >= focus.layer.index && net.ready)
+      drawPointValue(focus, Math.abs(displayLevel(focus.layer, focus.value)));
     ctx.restore();
   }
   for (const l of net.graph) drawKernelBank(l);
@@ -2629,7 +2798,339 @@ function drawKernelBank(l) {
   }
 }
 
+// Browser adapter for portable tensor JSON. Use the same compiler as checkpoints.
+function tensorModel(spec) {
+  const { name, shape, layers, sample, labels, state_dict } = spec;
+  check(Array.isArray(shape) && (shape.length === 2 || shape.length === 3) &&
+    shape.every(positive), "Expected a token matrix or image shape.");
+  check(state_dict && typeof state_dict === "object", "Include the model's state_dict.");
+  const weights = new Map();
+  for (const [key, value] of Object.entries(state_dict)) {
+    const dims = [];
+    let row = value;
+    while (Array.isArray(row) && dims.length < 4) {
+      dims.push(row.length);
+      row = row[0];
+    }
+    check(dims.length && dims.every(positive) && tensor(value, dims), "Invalid tensor " + key);
+    weights.set(key, { shape: dims, data: Float32Array.from(value.flat(3)) });
+  }
+  check(sample == null || tensor(sample, [sizeOf(shape)]), "Check the sample length and values.");
+  const plan = { shape, layers, labels, normalization: spec.normalization || "unit" };
+  if (shape.length === 3) normalization(plan);
+  return { name, shape, sample, labels, plan, weights, cnn: true };
+}
+
+function attentionCaption(l) {
+  const { H, D, T, E, causal } = l.attention;
+  switch (l.op) {
+    case "mha_qkv": return "Q, K, V · " + T + " × " + E;
+    case "mha_scores": return H + (H === 1 ? " head" : " heads") + (causal ? " · causal" : " · query × key");
+    case "mha_mix": return "A × V · " + D + " per head";
+    case "multihead_attention": return "Concat + linear · " + l.dims.join(" × ");
+  }
+}
+
+// Labels share the feature-map grid transform, so hit tests and zoom stay in sync.
+function drawHeadLabels(l) {
+  if (!l.attention || l.op === "multihead_attention") return;
+  const size = Math.min(14 / scale, 15, l.gutter * l.pitch * 0.7);
+  if (size * scale < 7) return;
+  for (let i = 0; i < l.dims[0]; i++) {
+    const [x, y] = gridAt(l, i * l.rows * l.across);
+    const name = l.op === "mha_qkv" ? ["Query", "Key", "Value"][i] : "Head " + (i + 1);
+    textAt(name, l.ox + (x + l.across / 2) * l.pitch,
+      l.oy + y * l.pitch - Math.min(14, l.gutter * l.pitch / 2), size, "#526c8d", 600);
+  }
+}
+
+// Display the operands of a selected score, rather than inventing fixed weights
+// for a dot product or drawing the entire softmax denominator on every click.
+function adjacentAttention(a, b, j, incoming, emit) {
+  const { T, E, D, causal, image } = b.attention;
+  const input = (t, e) => image ? e * T + t : t * E + e;
+  const head = (t, e) => (Math.floor(e / D) * T + t) * D + e % D;
+  if (b.op === "mha_qkv" || b.op === "multihead_attention") {
+    const first = b.op === "mha_qkv";
+    // At either end of the block, the external tensor can be CHW or token-major.
+    const flat = first ? !incoming : incoming;
+    const t = flat && image ? j % T : Math.floor(j / (flat || first ? E : D)) % T;
+    const e = flat ? (image ? Math.floor(j / T) : j % E)
+      : Math.floor(j / (T * (first ? E : D))) * (first ? E : D) + j % (first ? E : D);
+    if (incoming) {
+      for (let i = 0; i < E; i++)
+        emit(first ? input(t, i) : head(t, i), b.weight[e * E + i]);
+    } else {
+      for (let o = 0; o < (first ? 3 : 1) * E; o++)
+        emit(first ? (Math.floor(o / E) * T + t) * E + o % E : input(t, o),
+          b.weight[o * E + e]);
+    }
+    return;
+  }
+  if (b.op === "mha_scores") {
+    if (incoming) {
+      const h = Math.floor(j / (T * T)), q = Math.floor(j / T) % T, k = j % T;
+      if (causal && k > q) return;
+      for (let d = h * D; d < (h + 1) * D; d++) {
+        emit(q * E + d, null);
+        emit((T + k) * E + d, null);
+      }
+    } else {
+      const part = Math.floor(j / (T * E)), t = Math.floor(j / E) % T;
+      const h = Math.floor((j % E) / D);
+      if (part === 2) return;
+      for (let i = 0; i < T; i++) {
+        const q = part === 0 ? t : i, k = part === 0 ? i : t;
+        if (!causal || k <= q) emit((h * T + q) * T + k, null);
+      }
+    }
+    return;
+  }
+  const scores = a.op === "mha_scores";
+  if (incoming) {
+    const h = Math.floor(j / (T * D)), q = Math.floor(j / D) % T;
+    for (let k = 0; k < (causal ? q + 1 : T); k++)
+      emit(scores ? (h * T + q) * T + k : (2 * T + k) * E + h * D + j % D, null);
+  } else if (scores) {
+    const row = Math.floor(j / T);
+    if (causal && j % T > row % T) return;
+    for (let d = 0; d < D; d++) emit(row * D + d, null);
+  } else if (j >= 2 * T * E) {
+    const h = Math.floor(j % E / D), k = Math.floor(j / E) % T;
+    for (let q = causal ? k : 0; q < T; q++) emit((h * T + q) * D + j % D, null);
+  }
+}
+
+function inspectAttention(v, line, panel, ready) {
+  const { layer: l, j } = v;
+  const { T, E, D, causal, image, name } = l.attention;
+  line("Module", name);
+  if (l.op === "mha_scores") {
+    const row = Math.floor(j / T), q = row % T, k = j % T;
+    line("Head", Math.floor(row / T) + 1);
+    line("Query → key", (q + 1) + " → " + (k + 1));
+    line("Probability", ready ? fmt(v.value) : "Pending");
+    if (causal && k > q) line("Mask", "Future token");
+    if (!ready) return;
+    const keys = Array.from({length: T}, (_, i) => i);
+    if (T > 8) keys.sort((a, b) => l.values[row * T + b] - l.values[row * T + a]);
+    const heading = document.createElement("strong");
+    heading.textContent = (T > 8 ? "Top 8 keys" : "Key weights") + " · query " + (q + 1);
+    panel.append(heading);
+    for (const i of keys.slice(0, 8)) {
+      const value = l.values[row * T + i];
+      const button = document.createElement("button");
+      button.className = "attention-key";
+      button.setAttribute("aria-pressed", String(i === k));
+      button.setAttribute("aria-label", "Key " + (i + 1) + ", " + fmt(value));
+      const bar = document.createElement("span");
+      bar.style.setProperty("--amount", 100 * value + "%");
+      button.append("K" + (i + 1), bar, (100 * value).toFixed(1) + "%");
+      button.onclick = () => {
+        const target = point(l, row * T + i);
+        selected = cnnHit(target.x, target.y);
+        draw();
+      };
+      panel.append(button);
+    }
+    return;
+  }
+  line("Activation", ready ? fmt(v.value) : "Pending");
+  if (l.op === "mha_qkv") {
+    line("Projection", ["Query", "Key", "Value"][Math.floor(j / (T * E))]);
+    line("Head", Math.floor(j % E / D) + 1);
+    line("Token, feature", [Math.floor(j / E) % T + 1, j % D + 1].join(", "));
+    line("Bias", fmt(l.bias?.[Math.floor(j / (T * E)) * E + j % E] ?? 0));
+  } else if (l.op === "mha_mix") {
+    line("Head", Math.floor(j / (T * D)) + 1);
+    line("Token, feature", [Math.floor(j / D) % T + 1, j % D + 1].join(", "));
+  } else {
+    const e = image ? Math.floor(j / T) : j % E;
+    line("Token, feature", [(image ? j % T : Math.floor(j / E)) + 1, e + 1].join(", "));
+    line("Bias", fmt(l.bias?.[e] ?? 0));
+  }
+}
+
+// Preserve the individual Q, K, V and per-head routes when the groups fit in
+// one column. A wide model uses the usual layer-level arrows at overview scale.
+function drawAttentionPaths(a, l, x1, x2) {
+  const { H } = l.attention;
+  if (H > 4) return false;
+  const values = a.op === "mha_qkv" && l.op === "mha_mix";
+  if (!values && a.index !== l.index - 1) return false;
+  const center = (layer, i) =>
+    layer.oy + (i * (layer.rows + layer.gutter) + layer.rows / 2) * layer.pitch;
+  const mid = (x1 + x2) / 2, size = Math.min(10, 5 / scale);
+  function path(y1, y2) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    if (values) {
+      const lane = 234;
+      ctx.bezierCurveTo(x1 + 44, y1, x1 + 32, lane, x1 + 86, lane);
+      ctx.lineTo(x2 - 96, lane);
+      ctx.bezierCurveTo(x2 - 44, lane, x2 - 65, y2, x2, y2);
+    } else ctx.bezierCurveTo(mid, y1, mid, y2, x2, y2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x2 - size, y2 - size / 2);
+    ctx.lineTo(x2, y2);
+    ctx.lineTo(x2 - size, y2 + size / 2);
+    ctx.stroke();
+    const t = progress - l.index + 1;
+    if (!values && t > 0 && t < 1) {
+      const u = 1 - t;
+      disc(x1 * u ** 3 + 3 * mid * u * t + x2 * t ** 3,
+        y1 + (y2 - y1) * t * t * (3 - 2 * t), 3 / scale, "#1764ee");
+    }
+  }
+  if (l.op === "mha_qkv") {
+    for (let i = 0; i < 3; i++) path(0, center(l, i));
+  } else for (let i = 0; i < H; i++) {
+    if (l.op === "mha_scores") {
+      path(center(a, 0), center(l, i) - 5);
+      path(center(a, 1), center(l, i) + 5);
+    } else if (values) path(center(a, 2), center(l, i) + 5);
+    else if (l.op === "mha_mix") path(center(a, i), center(l, i) - 5);
+    else path(center(a, i), 0);
+  }
+  return true;
+}
+
 const examples=[{"name":"Threshold classifier","shape":[3],"layers":[{"type":"dense","weight":[[2.711378574371338,2.591461181640625,2.6358249187469482],[-2.3723673820495605,-2.2863974571228027,-2.404217481613159],[-2.7382137775421143,-2.9159317016601562,-2.8374006748199463],[2.474480152130127,2.3777544498443604,2.497249126434326]],"bias":[-3.6592299938201904,3.1344821453094482,4.115091800689697,-3.324826240539551],"activation":"sigmoid"},{"type":"dense","weight":[[-3.3865532875061035,3.960920572280884,3.050687074661255,-3.500333309173584],[1.4392297267913818,-0.8572995066642761,-1.558232069015503,1.3150347471237183],[-3.788365364074707,3.805030345916748,3.0307459831237793,-3.564476251602173],[-3.5457687377929688,3.403209924697876,2.9529061317443848,-3.9789927005767822]],"bias":[0.856985867023468,1.2969790697097778,1.183471441268921,1.4846162796020508],"activation":"sigmoid"},{"type":"dense","weight":[[2.5268945693969727,-1.6833205223083496,2.345214605331421,2.7386116981506348],[-2.2246546745300293,0.8684043288230896,-2.9812893867492676,-2.879145860671997]],"bias":[-2.7679665088653564,2.190525770187378],"activation":"softmax"}],"labels":["Low","High"],"sample":[0.8500000238418579,0.2199999988079071,0.49000000953674316]},{"name":"Deep spiral","shape":[2],"layers":[{"type":"dense","weight":[[-0.163700133562088,-0.06017494946718216],[0.3222696781158447,0.3662620782852173],[-0.8290425539016724,-0.5944648385047913],[1.7320700883865356,-0.8220022916793823],[0.8403255939483643,0.49481481313705444],[-0.10500078648328781,-1.285782814025879],[-1.359613060951233,0.9816796183586121]],"bias":[-0.0012068042997270823,0.14104792475700378,0.09943459928035736,-0.35354217886924744,-0.03253212198615074,0.7479398846626282,0.16478180885314941],"activation":"tanh"},{"type":"dense","weight":[[-0.062327466905117035,0.3639282286167145,-0.16247770190238953,0.5674834251403809,0.5044445395469666,-0.6197726726531982,-0.09718524664640427],[0.2426483929157257,-0.01082745473831892,0.5491339564323425,-0.037127405405044556,-1.000091552734375,0.3781730532646179,0.5463632345199585],[-0.12241700291633606,0.02869495563209057,0.07247401773929596,-0.7191494107246399,-0.9424099326133728,0.3523903787136078,0.1867845207452774],[-0.09012611210346222,0.003004939528182149,0.20488092303276062,-0.41068288683891296,-0.7410875558853149,0.6651773452758789,-0.17714859545230865],[-0.22130820155143738,-0.3561737537384033,0.36823344230651855,-0.6166624426841736,-0.5713212490081787,0.357938289642334,0.10550609976053238],[-0.1623717099428177,-0.17781008780002594,-0.36964112520217896,0.48223763704299927,0.6834185123443604,-0.35916760563850403,-0.3770625591278076],[0.03878010809421539,0.08255833387374878,0.5610629916191101,-0.04758160933852196,-1.0169470310211182,0.553159773349762,0.6913592219352722]],"bias":[0.30565133690834045,-0.12130489945411682,-0.24382533133029938,0.035955317318439484,-0.16747704148292542,0.288263738155365,-0.318697988986969],"activation":"tanh"},{"type":"dense","weight":[[-0.2878139019012451,0.37013334035873413,0.481417715549469,-0.031263865530490875,0.6120779514312744,-0.16425679624080658,0.8200271725654602],[-0.3648967742919922,0.5552492141723633,0.24431778490543365,-0.10048692673444748,0.25704941153526306,-0.38536861538887024,0.35931214690208435],[-0.18655957281589508,0.2905436158180237,0.8910343050956726,0.25011637806892395,0.786763072013855,-0.8640581965446472,0.39220601320266724],[-0.6450294256210327,0.745248019695282,0.8364147543907166,0.0695919394493103,0.600923478603363,-0.45972734689712524,0.1727159470319748],[-0.44845709204673767,0.3545437157154083,0.3326769769191742,0.588238000869751,0.5852148532867432,-0.5227777361869812,0.713761031627655],[0.6833835244178772,-0.6849687695503235,-0.697663426399231,-0.31545478105545044,-0.9897354245185852,0.5096921920776367,-0.9041111469268799],[-0.5456393957138062,0.7212347984313965,0.7875807285308838,0.5102635025978088,0.7834451794624329,-0.44400501251220703,0.7745377421379089]],"bias":[0.054098617285490036,-0.05210238695144653,0.04571118578314781,0.02780827321112156,-0.0027299451176077127,-0.12480553239583969,0.10469340533018112],"activation":"tanh"},{"type":"dense","weight":[[-0.728226363658905,-0.34789514541625977,-0.01820797100663185,-0.15193724632263184,0.03832128643989563,0.48727184534072876,-0.3619098663330078],[-0.09774987399578094,0.06835867464542389,-0.1062568947672844,-0.1762002408504486,-0.5713454484939575,0.9505167603492737,-0.2200712263584137],[0.5299941301345825,0.029407886788249016,0.5370176434516907,0.4588088095188141,0.63584965467453,-0.4812650978565216,0.5306176543235779],[-0.02016400173306465,-0.2060517519712448,0.6035270094871521,0.5463809370994568,0.49408212304115295,-0.8750434517860413,0.6395131945610046],[-0.5210154056549072,-0.33931970596313477,-0.3775053322315216,-0.5925003290176392,-0.07008233666419983,0.966821551322937,-0.2058376669883728],[-0.28287196159362793,-0.15367305278778076,-0.45575425028800964,-0.5159813165664673,-0.4139353036880493,0.9408922791481018,-0.5073597431182861],[0.4180510938167572,0.3464576005935669,0.12076888978481293,0.4097060263156891,-0.10638684034347534,-0.3853057622909546,0.4552713930606842]],"bias":[-0.029638193547725677,0.16421779990196228,-0.1925094574689865,-0.195965975522995,-0.0362696535885334,0.1363070011138916,0.06673569977283478],"activation":"tanh"},{"type":"dense","weight":[[0.15320010483264923,0.274673730134964,-0.3555646240711212,-0.3212893307209015,0.833120584487915,0.8496301770210266,-0.05504487827420235],[0.2094060778617859,0.06811720132827759,0.38953733444213867,0.773983359336853,-0.4776836037635803,-1.0153648853302002,0.33250612020492554],[-0.1439066380262375,0.6267805099487305,-0.29184991121292114,-0.49703824520111084,0.7742206454277039,0.9808740019798279,0.3041183054447174],[-0.19409288465976715,-0.478337824344635,0.5516852736473083,0.9402891993522644,-0.25380897521972656,-0.9918341040611267,-0.04915934428572655],[0.09968593716621399,-0.07814854383468628,0.42120128870010376,0.7928473949432373,-0.8624338507652283,-0.9179284572601318,-0.07535017281770706],[0.07270291447639465,0.6270123720169067,-0.36494067311286926,-0.935133159160614,0.5799010992050171,0.8408782482147217,0.06129153445363045],[0.3730534315109253,0.4804697036743164,-0.7514660358428955,-0.8490594029426575,0.31597790122032166,0.46843597292900085,-0.40614253282546997]],"bias":[-0.07264779508113861,-0.18226075172424316,-0.12338702380657196,-0.15946628153324127,-0.029691142961382866,-0.015982210636138916,-0.006955752614885569],"activation":"tanh"},{"type":"dense","weight":[[0.3148251473903656,-0.6158947944641113,0.49753430485725403,-0.3180111348628998,-0.5243024230003357,0.69582200050354,0.15841737389564514],[0.41301533579826355,-0.2094312608242035,0.5492420196533203,-0.39002367854118347,-0.7413350343704224,0.7077926993370056,0.5003542304039001],[0.18056657910346985,-0.6194432973861694,0.7204362750053406,-0.7418826222419739,-0.7007901668548584,0.8433247804641724,0.48098331689834595],[-0.38257041573524475,1.0924664735794067,-0.3233620524406433,0.7805057168006897,0.45304837822914124,-0.24492411315441132,-0.16408796608448029],[0.3321812152862549,-0.46302083134651184,0.32511767745018005,-0.8809657096862793,-0.34180834889411926,0.8988895416259766,0.7207286357879639],[0.299635648727417,-0.51512211561203,0.6736831665039062,-0.5110588073730469,-0.4366825819015503,0.6548635363578796,-0.06896458566188812],[0.39485055208206177,-0.7287917733192444,0.39009785652160645,-0.792997419834137,-0.722188413143158,0.2377903014421463,0.3754071891307831]],"bias":[-0.015173902735114098,0.14463341236114502,0.17264430224895477,0.15123632550239563,0.3607272803783417,-0.12624509632587433,0.01598536968231201],"activation":"tanh"},{"type":"dense","weight":[[-0.253702312707901,0.13039536774158478,0.27819740772247314,-0.21761219203472137,-0.315172404050827,0.010902018286287785,-0.2932010293006897],[-0.16329386830329895,0.04894658550620079,0.3541470468044281,-0.40723878145217896,-0.11510751396417618,-0.19790510833263397,0.2761327624320984],[0.069237120449543,0.481839656829834,0.3223179280757904,0.07337581366300583,0.3725966215133667,0.6079385280609131,0.4645295739173889],[0.3335394859313965,0.34626784920692444,0.52064448595047,-0.034736450761556625,0.645618736743927,0.5436522960662842,0.48812949657440186],[0.18990980088710785,0.08095073699951172,0.5713622570037842,0.4554750323295593,0.09248284995555878,0.09373173117637634,0.18724244832992554],[-0.16915492713451385,-0.2645409107208252,-0.4969169497489929,0.016891544684767723,-0.08876343816518784,-0.3384646773338318,-0.2741479277610779],[-0.3714524507522583,-0.24017558991909027,-0.5721879005432129,0.09581828862428665,-0.4606182873249054,-0.5013987421989441,-0.7396261096000671]],"bias":[0.3569071590900421,0.1100350171327591,0.1545824408531189,-0.14260834455490112,-0.10139741003513336,-0.1634453982114792,0.17894890904426575],"activation":"tanh"},{"type":"dense","weight":[[-0.0495552159845829,-0.2648470103740692,0.4122529923915863,0.5961945652961731,0.3298315107822418,-0.4029269218444824,0.03274879232048988],[0.2557656764984131,0.07367122918367386,-0.009993072599172592,0.04688689857721329,-0.04905872792005539,0.03460666164755821,-0.4694768488407135],[-0.0833558663725853,0.19173270463943481,-0.2523348331451416,0.33356162905693054,-0.0025828774087131023,0.11602859944105148,-0.09387964010238647],[0.23719772696495056,0.0010709285270422697,-0.15137608349323273,0.04360022768378258,-0.15620367228984833,0.0834072157740593,-0.5402787923812866],[-0.31558161973953247,-0.08169519901275635,-0.6033855676651001,-0.36881712079048157,-0.18958882987499237,0.1890830397605896,0.3489706218242645],[-0.06519415229558945,-0.35940179228782654,-0.3734672963619232,-0.4179666340351105,-0.19604837894439697,0.2247246950864792,0.32962167263031006],[0.29078978300094604,-0.13631375133991241,-0.49536341428756714,-0.4519417881965637,-0.17788293957710266,-0.015808911994099617,0.35942450165748596]],"bias":[-0.037406016141176224,0.44699713587760925,0.6830377578735352,0.47959575057029724,-0.23082473874092102,-0.12570720911026,-0.37319156527519226],"activation":"tanh"},{"type":"dense","weight":[[0.2504100501537323,-0.5015164613723755,0.07417948544025421,-0.18210627138614655,0.5149205327033997,0.03037898987531662,0.5843360424041748],[0.06001101806759834,0.12196049839258194,0.27724769711494446,0.11445628106594086,-0.14273186028003693,-0.5264925956726074,-0.30667510628700256],[0.41274774074554443,0.492838591337204,0.43270236253738403,0.25842246413230896,-0.5672191977500916,-0.32748863101005554,-0.6029611229896545],[-0.1287143975496292,0.014089362695813179,-0.7685525417327881,-0.2350737452507019,0.03970900923013687,-0.012844309210777283,0.15345333516597748],[0.0643724575638771,0.14317360520362854,0.5146428942680359,0.32232803106307983,-0.1874234825372696,-0.14017397165298462,0.045799534767866135],[-0.0010282975854352117,0.15892677009105682,-0.11758366972208023,0.29665666818618774,-0.37787944078445435,-0.574964165687561,-0.5880019068717957],[-0.4212300777435303,-0.010121122933924198,-0.23713473975658417,-0.05351977422833443,0.34421855211257935,0.25631430745124817,0.1469906121492386]],"bias":[-0.3519284725189209,0.3640148639678955,-0.09846879541873932,-0.6372386813163757,0.4585404098033905,0.2990671694278717,-0.3048555552959442],"activation":"tanh"},{"type":"dense","weight":[[0.4326035976409912,-0.5116799473762512,-0.5960875749588013,0.7766047716140747,-0.5485789179801941,-0.2611626088619232,0.4653615653514862],[-0.6075677871704102,0.5545740127563477,0.6497365832328796,-0.4674983620643616,0.32115569710731506,0.6586621403694153,-0.2953478693962097]],"bias":[-0.07768812775611877,0.5733305811882019],"activation":"softmax"}],"labels":["Arm A","Arm B"],"sample":[0.4000000059604645,-0.6800000071525574]},{"name":"Digit CNN","shape":[1,8,8],"layers":[{"type":"conv2d","stride":[1,1],"padding":[0,0],"dilation":[1,1],"weight":[[[[-0.056078240275382996,1.555942177772522,0.31036826968193054],[1.0384060144424438,1.2425248622894287,0.6509862542152405],[-0.13020563125610352,0.9786144495010376,1.604230523109436]]],[[[-0.36192187666893005,-1.6582719087600708,0.6154502630233765],[-1.4688429832458496,0.9924157857894897,0.6350553631782532],[1.095621943473816,1.6520655155181885,0.5011440515518188]]],[[[1.5325922966003418,0.1403963267803192,0.45226147770881653],[1.7179014682769775,1.0624321699142456,0.4383370578289032],[0.6152173280715942,-0.03722929581999779,-0.9998956918716431]]],[[[-0.19448384642601013,-0.29380637407302856,-0.23837785422801971],[-0.019507169723510742,0.019634485244750977,-0.10555803775787354],[-0.11363542079925537,-0.1408282220363617,-0.19142556190490723]]]],"bias":[0.2911277115345001,0.8600635528564453,0.33624204993247986,-0.2996155619621277],"activation":"relu"},{"type":"maxpool2d","kernel":[2,2],"stride":[2,2]},{"type":"dense","weight":[[-0.21695375442504883,0.48262977600097656,-0.40829288959503174,-0.17835783958435059,-0.017000434920191765,-0.7724120020866394,0.8837593197822571,0.9068303108215332,0.8804571032524109,0.05238357558846474,0.23136019706726074,-0.48713991045951843,0.6587270498275757,0.6542639136314392,0.41787996888160706,-0.14948545396327972,0.36924824118614197,1.2807624340057373,0.4704439640045166,-0.7268434762954712,-0.1502155363559723,-0.7286216616630554,0.10287398099899292,-1.1451319456100464,0.25726866722106934,-0.5748916268348694,0.6060519218444824,0.16521905362606049,0.06284650415182114,-0.01650083065032959,0.04446409270167351,0.07630594819784164,-0.08758728206157684,0.04701578617095947,0.08001767098903656,-0.027843039482831955],[0.25705116987228394,-0.3467477262020111,0.5426400899887085,0.22911985218524933,-0.48818325996398926,0.5576708316802979,0.439736545085907,-1.005118489265442,-0.26191458106040955,0.3174695670604706,-0.3734581768512726,0.2826650142669678,0.8572686314582825,0.451171875,0.9465121626853943,0.06100297346711159,-0.8422561287879944,0.06118922308087349,-0.00015375210205093026,0.06066722795367241,-0.17840313911437988,0.04540877044200897,0.33651190996170044,0.46215128898620605,0.4880770146846771,0.9564690589904785,0.3394773304462433,-0.11838670819997787,-0.08697366714477539,0.011429309844970703,0.09532134234905243,0.01623622700572014,0.10345421731472015,-0.0031794707756489515,0.04883233830332756,-0.15043412148952484],[-0.02256813645362854,0.0022172112949192524,-0.04755888506770134,-0.11688528954982758,-0.033749185502529144,0.2967603802680969,0.12486758083105087,-0.2707778513431549,-0.10351110994815826,-0.2933806777000427,-0.110819011926651,0.13711805641651154,0.07615617662668228,-0.26820963621139526,0.18550623953342438,-0.23934800922870636,-0.19278612732887268,-0.2498490959405899,0.0044842930510640144,-0.03266070783138275,-0.20143021643161774,-0.25592270493507385,-0.14777059853076935,-0.35268595814704895,-0.06485577672719955,-0.20383033156394958,-0.05619533732533455,-0.11406177282333374,0.16464680433273315,-0.13683336973190308,-0.10201041400432587,-0.10865768045186996,0.13743416965007782,-0.004034420009702444,-0.1330128014087677,-0.12783604860305786],[0.38823896646499634,-0.14956727623939514,0.033759456127882004,-0.3267715275287628,-0.7193787693977356,-0.6812162399291992,-0.1304713636636734,0.958196759223938,-0.41949692368507385,-0.2889808118343353,-0.8791424036026001,0.3001231849193573,1.5990867614746094,0.8207456469535828,1.218202829360962,0.6818690299987793,0.719573974609375,-0.36561334133148193,0.5612232089042664,-0.10931176692247391,0.32999563217163086,-0.321206659078598,-1.1151957511901855,0.8942139744758606,0.7494809627532959,1.3322798013687134,-0.2003743052482605,0.13293662667274475,0.15616732835769653,0.10812054574489594,-0.04699981212615967,0.06943881511688232,0.13819637894630432,-0.15084294974803925,-0.13224101066589355,0.13544109463691711],[-0.1843193769454956,0.7678528428077698,0.28371062874794006,0.051843635737895966,1.4213155508041382,0.7813204526901245,-0.5049468278884888,-0.33391472697257996,-0.49495065212249756,-0.9053556323051453,0.610491931438446,-0.13951069116592407,-0.48092201352119446,0.5536745190620422,0.08370323479175568,-0.4374236762523651,0.05308728292584419,-1.0219453573226929,0.18753454089164734,-0.15167099237442017,0.922914981842041,0.3267364203929901,-0.5174647569656372,0.3178919851779938,-0.2277669459581375,-0.8782973289489746,0.2725876271724701,0.11306820809841156,-0.021209657192230225,-0.16064557433128357,-0.1343175619840622,0.13889402151107788,-0.10359229892492294,0.10914665460586548,0.10621325671672821,0.08600984513759613],[-0.08593422174453735,-0.1307430863380432,0.018055986613035202,-0.16829662024974823,-0.11309388279914856,-0.15661849081516266,-0.29754671454429626,-0.2369774729013443,-0.2102586328983307,-0.1834927350282669,0.01708054728806019,-0.07133603096008301,-0.22097815573215485,0.07456967234611511,0.016713222488760948,-0.19047994911670685,-0.18131394684314728,0.06086781993508339,0.0689580887556076,-0.07988497614860535,0.03148965165019035,0.10296034812927246,-0.1620645672082901,-0.04401526227593422,-0.16273319721221924,-0.0023555068764835596,-0.08211137354373932,0.14516878128051758,0.056863605976104736,0.1546633243560791,-0.15593373775482178,0.11612002551555634,0.03472622483968735,0.05455239862203598,0.07089507579803467,0.05833911895751953],[0.030261438339948654,0.3430825471878052,-0.2125529646873474,0.45678162574768066,-0.002903771586716175,-0.41508498787879944,0.13319335877895355,0.9469241499900818,-0.08923757821321487,0.9567875862121582,1.5328439474105835,0.747133195400238,-0.0591418482363224,-0.10424619168043137,-6.982812192291021e-05,-0.5234600901603699,-0.612679660320282,-0.6139044165611267,-0.9962297081947327,-0.5597764253616333,-0.7138206362724304,0.3454059362411499,-0.26603153347969055,0.043543070554733276,0.5506047010421753,0.3411121964454651,0.19571687281131744,0.11063617467880249,0.15895724296569824,-0.12027162313461304,-0.0004386703367345035,0.03395402431488037,0.01649683713912964,-0.12202008813619614,-0.006300747394561768,-0.029959797859191895],[-0.37605196237564087,-0.5259482264518738,-1.0294690132141113,0.5353840589523315,-1.032151222229004,0.8203825354576111,0.06379654258489609,0.12917445600032806,-0.38991737365722656,0.4688079059123993,-0.26693713665008545,-0.49046286940574646,0.6994842886924744,-1.5179837942123413,0.9787188172340393,0.435249924659729,0.8283803462982178,-0.701908528804779,-0.4615785479545593,0.3669811189174652,-0.4014076292514801,0.998996376991272,-0.3520748019218445,-0.053255267441272736,0.6029162406921387,0.6141905188560486,1.393740177154541,0.12291630357503891,-0.05834949016571045,-0.15968869626522064,0.08939989656209946,0.12576989829540253,-0.08143170922994614,-0.11478259414434433,0.1621524691581726,-0.011069159023463726],[-0.14746753871440887,-0.6992081999778748,-0.9109039306640625,0.20919184386730194,0.8700647354125977,-0.45476898550987244,0.8237887620925903,0.7382785677909851,0.6458045840263367,0.06788821518421173,-1.2018224000930786,-0.6893325448036194,0.1565466821193695,0.6457447409629822,-1.2867907285690308,0.4163893461227417,-0.23924513161182404,-0.16760972142219543,-0.9152284860610962,0.554088294506073,-0.7920919060707092,0.6092479228973389,0.8632156252861023,0.19294151663780212,0.2732061743736267,0.5004098415374756,-0.7670063376426697,0.008445501327514648,0.019443532451987267,-0.07995229959487915,0.11582152545452118,0.10426565259695053,-0.1434023678302765,0.03781098127365112,0.03269559144973755,-0.14642685651779175],[-0.033845946192741394,-0.023172909393906593,-0.31144192814826965,-0.17117488384246826,-0.11725597083568573,-0.08968702703714371,-0.2943927049636841,-0.16414575278759003,-0.07627303898334503,-0.08916860818862915,-0.2841692268848419,-0.24734672904014587,0.005424474366009235,0.18478170037269592,-0.19990091025829315,0.11393779516220093,-0.3163203001022339,-0.10317414253950119,-0.014803774654865265,-0.3385981023311615,-0.24758605659008026,0.09465152025222778,-0.30010777711868286,-0.09389373660087585,-0.12015517055988312,0.01785319857299328,-0.23090481758117676,-0.10186638683080673,-0.04607979580760002,0.1338862031698227,0.1139059066772461,0.0015265743713825941,-0.1356298178434372,0.07996301352977753,-0.10794626176357269,0.12498738616704941],[-0.29153841733932495,-0.09998365491628647,-0.13446477055549622,-0.10342994332313538,-0.2740136384963989,-0.06543503701686859,-0.20662909746170044,-0.30114826560020447,-0.09463071823120117,-0.26107725501060486,-0.08611057698726654,0.12450681626796722,0.13989102840423584,0.020124118775129318,0.12092715501785278,-0.15723131597042084,-0.3057267367839813,-0.015739943832159042,-0.10382364690303802,0.16114047169685364,-0.1856718212366104,0.020833751186728477,0.2202039659023285,-0.19727730751037598,-0.05100947618484497,-0.013427933678030968,-0.11193612962961197,-0.14434407651424408,-0.10087259858846664,0.017777305096387863,-0.014464139938354492,0.031062087044119835,0.136348694562912,-0.08118391036987305,0.11587023735046387,0.031135421246290207],[-0.02931886352598667,-0.2626117169857025,-0.13221676647663116,-0.13763976097106934,-0.2844245135784149,-0.000693359412252903,-0.2667343020439148,0.00609620101749897,-0.12477341294288635,-0.027082912623882294,0.037644706666469574,-0.22330062091350555,-0.12051355838775635,-0.04061313346028328,-0.058169618248939514,-0.2675333023071289,-0.14098037779331207,-0.16203194856643677,0.07777725160121918,-0.3015627861022949,-0.24141369760036469,-0.08394479751586914,-0.25566840171813965,-0.12173465639352798,-0.08794461190700531,-0.011286556720733643,-0.020242052152752876,-0.058939456939697266,-0.12511621415615082,-0.03780701011419296,0.1623038649559021,0.08565413951873779,-0.025535523891448975,0.16576693952083588,0.050276003777980804,0.14303039014339447],[-0.27583831548690796,-0.11715660989284515,-0.28428545594215393,-0.16413307189941406,-0.2639501988887787,-0.19317427277565002,-0.06204601377248764,-0.11559610068798065,-0.28361961245536804,-0.15106289088726044,-0.0335201732814312,0.09949847310781479,-0.19477029144763947,-0.20219993591308594,-0.08992137759923935,-0.09435015916824341,-0.07190397381782532,0.027804892510175705,-0.15691685676574707,0.057631853967905045,-0.3141426146030426,-0.1306060403585434,0.2809559404850006,-0.12014102190732956,0.14766180515289307,0.031257983297109604,-0.11199430376291275,0.04443987458944321,-0.04770972579717636,0.10712520778179169,-0.13014279305934906,-0.12547217309474945,0.018154462799429893,-0.08663326501846313,-0.06433077901601791,0.015373925678431988],[-0.09132610261440277,-0.03321617841720581,-0.11797720193862915,0.04188601300120354,-0.038261353969573975,-0.018670380115509033,-0.13276652991771698,0.10500979423522949,-0.15892785787582397,-0.0018292268505319953,-0.07343024015426636,0.012063245289027691,0.06167956441640854,-0.05064952373504639,-0.08397285640239716,-0.12059371173381805,-0.09592583030462265,0.024191003292798996,-0.01122417114675045,0.12812626361846924,-0.05806589126586914,-0.016316791996359825,0.061167001724243164,0.07335754483938217,-0.08791576325893402,0.10754519701004028,0.007916947826743126,0.14488886296749115,0.005079865455627441,0.04773958772420883,-0.13702994585037231,0.044733643531799316,-0.0988571047782898,0.10333661735057831,0.16273611783981323,0.09421142190694809],[0.6125343441963196,-0.7856767773628235,0.2295321226119995,1.1930046081542969,0.1997079998254776,0.6608102321624756,0.20112481713294983,-0.20960326492786407,-0.2597246468067169,0.019307255744934082,-0.5791241526603699,1.1275732517242432,-0.247596874833107,-0.9669578075408936,-0.3899872303009033,-0.11271551996469498,0.5593662858009338,-0.10982947796583176,-0.4644666016101837,0.8043655753135681,-0.04424221068620682,0.38530272245407104,1.4369741678237915,-0.2684614360332489,0.00452901516109705,-1.0381255149841309,1.0379037857055664,0.06492865085601807,-0.05367732048034668,-0.12599460780620575,0.11152850091457367,-0.08427731692790985,0.15559028089046478,-0.16397783160209656,-0.14636465907096863,-0.11873418092727661],[-0.1856490820646286,-0.2795923352241516,-0.03886547312140465,-0.13853290677070618,-0.03443802148103714,-0.04944359511137009,-0.18672244250774384,-0.1278458535671234,-0.12029412388801575,-0.25272464752197266,-0.2140011042356491,0.09325982630252838,0.04569261893630028,0.22857408225536346,-0.16411958634853363,-0.0454300194978714,-0.04189557954668999,-0.05921139195561409,0.0074304542504251,-0.1849810928106308,-0.030052853748202324,-0.025020500645041466,-0.05107393115758896,0.23245880007743835,0.15537548065185547,0.053395967930555344,-0.054923541843891144,-0.03421056270599365,-0.08264472335577011,-0.13867157697677612,-0.09919162839651108,-0.04682328552007675,-0.11163192987442017,0.12840107083320618,0.0825115293264389,0.13859830796718597]],"bias":[0.17359191179275513,0.36422163248062134,-0.23993448913097382,-0.18843670189380646,-0.04707103595137596,-0.09030335396528244,-0.4860236346721649,-0.20923233032226562,-0.2537347972393036,-0.27532854676246643,-0.08406266570091248,-0.2709196209907532,-0.09184038639068604,-0.1487768590450287,0.34588247537612915,-0.2636740505695343],"activation":"relu"},{"type":"dense","weight":[[0.3114599883556366,0.772982120513916,-0.09021767973899841,0.2168111503124237,-1.1471306085586548,-0.07626594603061676,-0.2866608798503876,0.6232626438140869,-1.2072008848190308,-0.023330669850111008,0.14127865433692932,0.025652293115854263,-0.22830073535442352,-0.06198844313621521,0.31408533453941345,-0.3316739797592163],[0.03437125310301781,-1.352167010307312,0.014498905278742313,-0.22019164264202118,1.2222622632980347,0.15970249474048615,0.997999906539917,-0.987174928188324,1.6600295305252075,0.03628166764974594,0.0018175378208979964,-0.014198964461684227,-0.0015090408269315958,0.15023553371429443,-0.19506828486919403,-0.11507643759250641],[1.0970336198806763,-0.5240727663040161,-0.08940873295068741,1.350398063659668,-0.8072478175163269,-0.2719653844833374,-0.5332029461860657,-1.6576809883117676,-0.10441718250513077,-0.08350972086191177,-0.033737894147634506,0.07985135912895203,0.0940275564789772,0.05646979808807373,-0.9769241809844971,-0.1014624759554863],[1.094454050064087,-0.7013987302780151,0.1412915289402008,0.29240337014198303,0.8140119910240173,0.0356813408434391,-0.7613582015037537,0.47075432538986206,-0.5728587508201599,0.06648874282836914,-0.31632161140441895,-0.2308816760778427,-0.04174567013978958,0.20175054669380188,-0.16564813256263733,-0.057831015437841415],[-0.797908365726471,0.32515427470207214,0.3499808609485626,0.39334580302238464,-0.253186970949173,0.33046090602874756,1.5158469676971436,1.385124683380127,-0.6774815917015076,0.02184435911476612,-0.32288458943367004,0.07951217144727707,-0.23517972230911255,-0.09267348051071167,-0.49640780687332153,0.027447374537587166],[-0.46334517002105713,-0.5181075930595398,-0.11078997701406479,0.23106761276721954,-0.2687291204929352,-0.06180843338370323,-1.1833348274230957,0.7128027677536011,0.33712247014045715,0.2031950205564499,0.02661687135696411,-0.11418543010950089,0.2243417501449585,0.21241876482963562,1.2629103660583496,-0.12819884717464447],[0.8147401809692383,1.1143594980239868,-0.05650820955634117,-1.2845425605773926,-0.7976003885269165,-0.02751416712999344,0.38660189509391785,0.6074342131614685,0.3610849678516388,0.08712279796600342,-0.08309577405452728,0.07899913936853409,-0.004879077896475792,0.0850699245929718,-0.16589079797267914,-0.14698761701583862],[-1.3434103727340698,1.456196665763855,0.017419012263417244,0.8047338128089905,0.7492639422416687,-0.28609102964401245,-1.0299229621887207,-0.36307650804519653,0.39141595363616943,0.08840284496545792,-0.2103029191493988,-0.3428056836128235,-0.058640263974666595,0.1769929826259613,-1.151348352432251,0.17000170052051544],[0.4383537769317627,0.1311427801847458,0.0643342062830925,0.12893269956111908,-0.16166509687900543,-0.35049739480018616,0.11864908784627914,-1.110845685005188,0.16023485362529755,0.017444215714931488,-0.27293530106544495,-0.3559679388999939,-0.26450711488723755,-0.11403846740722656,0.31890684366226196,-0.3734222948551178],[-0.2728726863861084,0.29643091559410095,0.19569970667362213,-0.5953174233436584,0.3692439794540405,0.22136767208576202,-1.0777299404144287,-1.7243660688400269,-0.5812702775001526,-0.061462849378585815,0.09082401543855667,-0.3306163549423218,-0.2443556785583496,0.1287824511528015,1.1178996562957764,-0.04715828597545624]],"bias":[-0.15461663901805878,-0.5488598942756653,0.5736691951751709,0.6962939500808716,-0.7160428762435913,0.7136412858963013,-0.3758965730667114,-0.24539226293563843,0.260385662317276,0.7888649106025696],"activation":"softmax"}],"labels":["0","1","2","3","4","5","6","7","8","9"],"sample":[0.0,0.0,0.4375,0.9375,0.8125,0.0625,0.0,0.0,0.0,0.5,0.8125,0.375,0.9375,0.25,0.0,0.0,0.0,0.125,0.0625,0.8125,0.8125,0.0,0.0,0.0,0.0,0.0,0.125,0.9375,0.6875,0.0625,0.0,0.0,0.0,0.0,0.0,0.0625,0.75,0.75,0.0625,0.0,0.0,0.0,0.0,0.0,0.0625,0.625,0.5,0.0,0.0,0.0,0.5,0.25,0.3125,0.875,0.5625,0.0,0.0,0.0,0.4375,0.8125,0.8125,0.5625,0.0,0.0]}];
+examples.push(tensorModel({
+  "name": "Multi-head attention",
+  "shape": [
+    4,
+    4
+  ],
+  "sample": [
+    1,
+    -0.35,
+    0.9,
+    -0.4,
+    -0.2,
+    1,
+    1,
+    -0.3,
+    0.95,
+    -0.15,
+    -0.4,
+    1,
+    -0.5,
+    0.85,
+    -0.2,
+    0.85
+  ],
+  "layers": [
+    {
+      "type": "multihead_attention",
+      "num_heads": 2
+    }
+  ],
+  "state_dict": {
+    "in_proj_weight": [
+      [
+        1.8,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1.8,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1.8,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1.8
+      ],
+      [
+        1.8,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1.8,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1.8,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1.8
+      ],
+      [
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "out_proj.weight": [
+      [
+        0.7,
+        0,
+        0.3,
+        0
+      ],
+      [
+        0,
+        0.7,
+        0,
+        0.3
+      ],
+      [
+        0.3,
+        0,
+        0.7,
+        0
+      ],
+      [
+        0,
+        0.3,
+        0,
+        0.7
+      ]
+    ]
+  }
+}
+));
 /* TorchVision ImageNet categories
 BSD 3-Clause License
 
@@ -2663,7 +3164,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 const imageNetLabels=["tench", "goldfish", "great white shark", "tiger shark", "hammerhead", "electric ray", "stingray", "cock", "hen", "ostrich", "brambling", "goldfinch", "house finch", "junco", "indigo bunting", "robin", "bulbul", "jay", "magpie", "chickadee", "water ouzel", "kite", "bald eagle", "vulture", "great grey owl", "European fire salamander", "common newt", "eft", "spotted salamander", "axolotl", "bullfrog", "tree frog", "tailed frog", "loggerhead", "leatherback turtle", "mud turtle", "terrapin", "box turtle", "banded gecko", "common iguana", "American chameleon", "whiptail", "agama", "frilled lizard", "alligator lizard", "Gila monster", "green lizard", "African chameleon", "Komodo dragon", "African crocodile", "American alligator", "triceratops", "thunder snake", "ringneck snake", "hognose snake", "green snake", "king snake", "garter snake", "water snake", "vine snake", "night snake", "boa constrictor", "rock python", "Indian cobra", "green mamba", "sea snake", "horned viper", "diamondback", "sidewinder", "trilobite", "harvestman", "scorpion", "black and gold garden spider", "barn spider", "garden spider", "black widow", "tarantula", "wolf spider", "tick", "centipede", "black grouse", "ptarmigan", "ruffed grouse", "prairie chicken", "peacock", "quail", "partridge", "African grey", "macaw", "sulphur-crested cockatoo", "lorikeet", "coucal", "bee eater", "hornbill", "hummingbird", "jacamar", "toucan", "drake", "red-breasted merganser", "goose", "black swan", "tusker", "echidna", "platypus", "wallaby", "koala", "wombat", "jellyfish", "sea anemone", "brain coral", "flatworm", "nematode", "conch", "snail", "slug", "sea slug", "chiton", "chambered nautilus", "Dungeness crab", "rock crab", "fiddler crab", "king crab", "American lobster", "spiny lobster", "crayfish", "hermit crab", "isopod", "white stork", "black stork", "spoonbill", "flamingo", "little blue heron", "American egret", "bittern", "crane bird", "limpkin", "European gallinule", "American coot", "bustard", "ruddy turnstone", "red-backed sandpiper", "redshank", "dowitcher", "oystercatcher", "pelican", "king penguin", "albatross", "grey whale", "killer whale", "dugong", "sea lion", "Chihuahua", "Japanese spaniel", "Maltese dog", "Pekinese", "Shih-Tzu", "Blenheim spaniel", "papillon", "toy terrier", "Rhodesian ridgeback", "Afghan hound", "basset", "beagle", "bloodhound", "bluetick", "black-and-tan coonhound", "Walker hound", "English foxhound", "redbone", "borzoi", "Irish wolfhound", "Italian greyhound", "whippet", "Ibizan hound", "Norwegian elkhound", "otterhound", "Saluki", "Scottish deerhound", "Weimaraner", "Staffordshire bullterrier", "American Staffordshire terrier", "Bedlington terrier", "Border terrier", "Kerry blue terrier", "Irish terrier", "Norfolk terrier", "Norwich terrier", "Yorkshire terrier", "wire-haired fox terrier", "Lakeland terrier", "Sealyham terrier", "Airedale", "cairn", "Australian terrier", "Dandie Dinmont", "Boston bull", "miniature schnauzer", "giant schnauzer", "standard schnauzer", "Scotch terrier", "Tibetan terrier", "silky terrier", "soft-coated wheaten terrier", "West Highland white terrier", "Lhasa", "flat-coated retriever", "curly-coated retriever", "golden retriever", "Labrador retriever", "Chesapeake Bay retriever", "German short-haired pointer", "vizsla", "English setter", "Irish setter", "Gordon setter", "Brittany spaniel", "clumber", "English springer", "Welsh springer spaniel", "cocker spaniel", "Sussex spaniel", "Irish water spaniel", "kuvasz", "schipperke", "groenendael", "malinois", "briard", "kelpie", "komondor", "Old English sheepdog", "Shetland sheepdog", "collie", "Border collie", "Bouvier des Flandres", "Rottweiler", "German shepherd", "Doberman", "miniature pinscher", "Greater Swiss Mountain dog", "Bernese mountain dog", "Appenzeller", "EntleBucher", "boxer", "bull mastiff", "Tibetan mastiff", "French bulldog", "Great Dane", "Saint Bernard", "Eskimo dog", "malamute", "Siberian husky", "dalmatian", "affenpinscher", "basenji", "pug", "Leonberg", "Newfoundland", "Great Pyrenees", "Samoyed", "Pomeranian", "chow", "keeshond", "Brabancon griffon", "Pembroke", "Cardigan", "toy poodle", "miniature poodle", "standard poodle", "Mexican hairless", "timber wolf", "white wolf", "red wolf", "coyote", "dingo", "dhole", "African hunting dog", "hyena", "red fox", "kit fox", "Arctic fox", "grey fox", "tabby", "tiger cat", "Persian cat", "Siamese cat", "Egyptian cat", "cougar", "lynx", "leopard", "snow leopard", "jaguar", "lion", "tiger", "cheetah", "brown bear", "American black bear", "ice bear", "sloth bear", "mongoose", "meerkat", "tiger beetle", "ladybug", "ground beetle", "long-horned beetle", "leaf beetle", "dung beetle", "rhinoceros beetle", "weevil", "fly", "bee", "ant", "grasshopper", "cricket", "walking stick", "cockroach", "mantis", "cicada", "leafhopper", "lacewing", "dragonfly", "damselfly", "admiral", "ringlet", "monarch", "cabbage butterfly", "sulphur butterfly", "lycaenid", "starfish", "sea urchin", "sea cucumber", "wood rabbit", "hare", "Angora", "hamster", "porcupine", "fox squirrel", "marmot", "beaver", "guinea pig", "sorrel", "zebra", "hog", "wild boar", "warthog", "hippopotamus", "ox", "water buffalo", "bison", "ram", "bighorn", "ibex", "hartebeest", "impala", "gazelle", "Arabian camel", "llama", "weasel", "mink", "polecat", "black-footed ferret", "otter", "skunk", "badger", "armadillo", "three-toed sloth", "orangutan", "gorilla", "chimpanzee", "gibbon", "siamang", "guenon", "patas", "baboon", "macaque", "langur", "colobus", "proboscis monkey", "marmoset", "capuchin", "howler monkey", "titi", "spider monkey", "squirrel monkey", "Madagascar cat", "indri", "Indian elephant", "African elephant", "lesser panda", "giant panda", "barracouta", "eel", "coho", "rock beauty", "anemone fish", "sturgeon", "gar", "lionfish", "puffer", "abacus", "abaya", "academic gown", "accordion", "acoustic guitar", "aircraft carrier", "airliner", "airship", "altar", "ambulance", "amphibian", "analog clock", "apiary", "apron", "ashcan", "assault rifle", "backpack", "bakery", "balance beam", "balloon", "ballpoint", "Band Aid", "banjo", "bannister", "barbell", "barber chair", "barbershop", "barn", "barometer", "barrel", "barrow", "baseball", "basketball", "bassinet", "bassoon", "bathing cap", "bath towel", "bathtub", "beach wagon", "beacon", "beaker", "bearskin", "beer bottle", "beer glass", "bell cote", "bib", "bicycle-built-for-two", "bikini", "binder", "binoculars", "birdhouse", "boathouse", "bobsled", "bolo tie", "bonnet", "bookcase", "bookshop", "bottlecap", "bow", "bow tie", "brass", "brassiere", "breakwater", "breastplate", "broom", "bucket", "buckle", "bulletproof vest", "bullet train", "butcher shop", "cab", "caldron", "candle", "cannon", "canoe", "can opener", "cardigan", "car mirror", "carousel", "carpenter's kit", "carton", "car wheel", "cash machine", "cassette", "cassette player", "castle", "catamaran", "CD player", "cello", "cellular telephone", "chain", "chainlink fence", "chain mail", "chain saw", "chest", "chiffonier", "chime", "china cabinet", "Christmas stocking", "church", "cinema", "cleaver", "cliff dwelling", "cloak", "clog", "cocktail shaker", "coffee mug", "coffeepot", "coil", "combination lock", "computer keyboard", "confectionery", "container ship", "convertible", "corkscrew", "cornet", "cowboy boot", "cowboy hat", "cradle", "crane", "crash helmet", "crate", "crib", "Crock Pot", "croquet ball", "crutch", "cuirass", "dam", "desk", "desktop computer", "dial telephone", "diaper", "digital clock", "digital watch", "dining table", "dishrag", "dishwasher", "disk brake", "dock", "dogsled", "dome", "doormat", "drilling platform", "drum", "drumstick", "dumbbell", "Dutch oven", "electric fan", "electric guitar", "electric locomotive", "entertainment center", "envelope", "espresso maker", "face powder", "feather boa", "file", "fireboat", "fire engine", "fire screen", "flagpole", "flute", "folding chair", "football helmet", "forklift", "fountain", "fountain pen", "four-poster", "freight car", "French horn", "frying pan", "fur coat", "garbage truck", "gasmask", "gas pump", "goblet", "go-kart", "golf ball", "golfcart", "gondola", "gong", "gown", "grand piano", "greenhouse", "grille", "grocery store", "guillotine", "hair slide", "hair spray", "half track", "hammer", "hamper", "hand blower", "hand-held computer", "handkerchief", "hard disc", "harmonica", "harp", "harvester", "hatchet", "holster", "home theater", "honeycomb", "hook", "hoopskirt", "horizontal bar", "horse cart", "hourglass", "iPod", "iron", "jack-o'-lantern", "jean", "jeep", "jersey", "jigsaw puzzle", "jinrikisha", "joystick", "kimono", "knee pad", "knot", "lab coat", "ladle", "lampshade", "laptop", "lawn mower", "lens cap", "letter opener", "library", "lifeboat", "lighter", "limousine", "liner", "lipstick", "Loafer", "lotion", "loudspeaker", "loupe", "lumbermill", "magnetic compass", "mailbag", "mailbox", "maillot", "maillot tank suit", "manhole cover", "maraca", "marimba", "mask", "matchstick", "maypole", "maze", "measuring cup", "medicine chest", "megalith", "microphone", "microwave", "military uniform", "milk can", "minibus", "miniskirt", "minivan", "missile", "mitten", "mixing bowl", "mobile home", "Model T", "modem", "monastery", "monitor", "moped", "mortar", "mortarboard", "mosque", "mosquito net", "motor scooter", "mountain bike", "mountain tent", "mouse", "mousetrap", "moving van", "muzzle", "nail", "neck brace", "necklace", "nipple", "notebook", "obelisk", "oboe", "ocarina", "odometer", "oil filter", "organ", "oscilloscope", "overskirt", "oxcart", "oxygen mask", "packet", "paddle", "paddlewheel", "padlock", "paintbrush", "pajama", "palace", "panpipe", "paper towel", "parachute", "parallel bars", "park bench", "parking meter", "passenger car", "patio", "pay-phone", "pedestal", "pencil box", "pencil sharpener", "perfume", "Petri dish", "photocopier", "pick", "pickelhaube", "picket fence", "pickup", "pier", "piggy bank", "pill bottle", "pillow", "ping-pong ball", "pinwheel", "pirate", "pitcher", "plane", "planetarium", "plastic bag", "plate rack", "plow", "plunger", "Polaroid camera", "pole", "police van", "poncho", "pool table", "pop bottle", "pot", "potter's wheel", "power drill", "prayer rug", "printer", "prison", "projectile", "projector", "puck", "punching bag", "purse", "quill", "quilt", "racer", "racket", "radiator", "radio", "radio telescope", "rain barrel", "recreational vehicle", "reel", "reflex camera", "refrigerator", "remote control", "restaurant", "revolver", "rifle", "rocking chair", "rotisserie", "rubber eraser", "rugby ball", "rule", "running shoe", "safe", "safety pin", "saltshaker", "sandal", "sarong", "sax", "scabbard", "scale", "school bus", "schooner", "scoreboard", "screen", "screw", "screwdriver", "seat belt", "sewing machine", "shield", "shoe shop", "shoji", "shopping basket", "shopping cart", "shovel", "shower cap", "shower curtain", "ski", "ski mask", "sleeping bag", "slide rule", "sliding door", "slot", "snorkel", "snowmobile", "snowplow", "soap dispenser", "soccer ball", "sock", "solar dish", "sombrero", "soup bowl", "space bar", "space heater", "space shuttle", "spatula", "speedboat", "spider web", "spindle", "sports car", "spotlight", "stage", "steam locomotive", "steel arch bridge", "steel drum", "stethoscope", "stole", "stone wall", "stopwatch", "stove", "strainer", "streetcar", "stretcher", "studio couch", "stupa", "submarine", "suit", "sundial", "sunglass", "sunglasses", "sunscreen", "suspension bridge", "swab", "sweatshirt", "swimming trunks", "swing", "switch", "syringe", "table lamp", "tank", "tape player", "teapot", "teddy", "television", "tennis ball", "thatch", "theater curtain", "thimble", "thresher", "throne", "tile roof", "toaster", "tobacco shop", "toilet seat", "torch", "totem pole", "tow truck", "toyshop", "tractor", "trailer truck", "tray", "trench coat", "tricycle", "trimaran", "tripod", "triumphal arch", "trolleybus", "trombone", "tub", "turnstile", "typewriter keyboard", "umbrella", "unicycle", "upright", "vacuum", "vase", "vault", "velvet", "vending machine", "vestment", "viaduct", "violin", "volleyball", "waffle iron", "wall clock", "wallet", "wardrobe", "warplane", "washbasin", "washer", "water bottle", "water jug", "water tower", "whiskey jug", "whistle", "wig", "window screen", "window shade", "Windsor tie", "wine bottle", "wing", "wok", "wooden spoon", "wool", "worm fence", "wreck", "yawl", "yurt", "web site", "comic book", "crossword puzzle", "street sign", "traffic light", "book jacket", "menu", "plate", "guacamole", "consomme", "hot pot", "trifle", "ice cream", "ice lolly", "French loaf", "bagel", "pretzel", "cheeseburger", "hotdog", "mashed potato", "head cabbage", "broccoli", "cauliflower", "zucchini", "spaghetti squash", "acorn squash", "butternut squash", "cucumber", "artichoke", "bell pepper", "cardoon", "mushroom", "Granny Smith", "strawberry", "orange", "lemon", "fig", "pineapple", "banana", "jackfruit", "custard apple", "pomegranate", "hay", "carbonara", "chocolate sauce", "dough", "meat loaf", "pizza", "potpie", "burrito", "red wine", "espresso", "cup", "eggnog", "alp", "bubble", "cliff", "coral reef", "geyser", "lakeside", "promontory", "sandbar", "seashore", "valley", "volcano", "ballplayer", "groom", "scuba diver", "rapeseed", "daisy", "yellow lady's slipper", "corn", "acorn", "hip", "buckeye", "coral fungus", "agaric", "gyromitra", "stinkhorn", "earthstar", "hen-of-the-woods", "bolete", "ear", "toilet tissue"];
 
-const workerCode="// Every incoming link is used both for evaluation and for drawing.\nfunction check(ok, message) {\n  if (!ok) throw new Error(message);\n}\nconst finite = (x) => Number.isFinite(x);\nconst sizeOf = (dims) => dims.reduce((a, b) => a * b, 1);\nconst positive = (x) => Number.isInteger(x) && x >= 1 && x <= 100000;\nconst acts = {\n  linear: (x) => x,\n  relu: (x) => Math.max(x, 0),\n  sigmoid: (x) => 1 / (1 + Math.exp(-x)),\n  tanh: Math.tanh,\n  softmax: (x) => x,\n};\nfunction tensor(x, dims) {\n  if (!dims.length) return finite(x);\n  return (\n    Array.isArray(x) &&\n    x.length === dims[0] &&\n    x.every((row) => tensor(row, dims.slice(1)))\n  );\n}\n// Extensible operation registry for scalar graphs.\nconst operationRegistry = new Map();\nfunction registerOperation(name, handler) {\n  check(typeof name === \"string\" && name.length && !operationRegistry.has(name), \"Invalid or duplicate operation \" + name);\n  check(typeof handler.build === \"function\" && typeof handler.reduce === \"function\", \"Operation requires build and reduce\");\n  operationRegistry.set(name, Object.freeze({...handler}));\n}\nfunction getOperation(name) {\n  const handler = operationRegistry.get(name);\n  check(handler, \"Unsupported layer \" + name);\n  return handler;\n}\nfunction weightedSum(v, values) {\n  let z = v.bias;\n  for (const {a,w} of v.incoming) z += values[a.layer.index][a.j] * w;\n  return z;\n}\nfunction maximum(v, values) {\n  let z = -Infinity;\n  for (const {a,w} of v.incoming) z = Math.max(z, values[a.layer.index][a.j] * w);\n  return z;\n}\nfunction buildDense(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      const n = w?.length;\n      check(\n        positive(n) && tensor(w, [n, prev.nodes.length]),\n        \"Dense weights must be [outputs, inputs] at layer \" +\n          graph.length +\n          \".\",\n      );\n      check(\n        b === undefined || tensor(b, [n]),\n        \"Wrong bias length at layer \" + graph.length + \".\",\n      );\n      const dst = column([n], op, act);\n      dst.nodes.forEach((v, i) => {\n        v.bias = b?.[i] ?? 0;\n        w[i].forEach((x, j) => link(prev.nodes[j], v, x));\n      });\n\n}\nfunction buildAdd(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      const other = graph[s.from];\n      check(\n        Number.isInteger(s.from) &&\n          other &&\n          other !== prev &&\n          other.dims.join() === prev.dims.join(),\n        \"Add requires a matching earlier source layer.\",\n      );\n      column(prev.dims, op, act).nodes.forEach((v, i) => {\n        link(prev.nodes[i], v, 1);\n        link(other.nodes[i], v, 1);\n      });\n\n}\nfunction buildSpatial(context, config) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      check(prev.dims.length === 3, \"Spatial operations need [C,H,W] input.\");\n      const [C, H, W] = prev.dims,\n        conv = config.convolution;\n      const O = conv ? w?.length : C;\n      const kernel = conv\n        ? [w?.[0]?.[0]?.length, w?.[0]?.[0]?.[0]?.length]\n        : s.kernel;\n      const stride = s.stride ?? (conv ? [1, 1] : kernel),\n        pad = s.padding ?? [0, 0],\n        dil = s.dilation ?? [1, 1];\n      check(\n        [kernel, stride, dil].every(\n          (x) => Array.isArray(x) && x.length === 2 && x.every(positive),\n        ) && positive(O),\n        \"Use positive pairs for spatial sizes.\",\n      );\n      check(\n        tensor(pad, [2]) &&\n          pad.every((x) => Number.isInteger(x) && x >= 0 && x <= 10000),\n        \"Invalid padding.\",\n      );\n      check(\n        conv || (!pad.some(Boolean) && dil.every((d) => d === 1)),\n        \"Pool padding and dilation are unsupported.\",\n      );\n      const [R, S] = kernel;\n      if (conv)\n        check(\n          tensor(w, [O, C, R, S]) && (b === undefined || tensor(b, [O])),\n          \"Expected [out, in, height, width] kernels and one bias per output channel.\",\n        );\n      const [oh, ow] = [H, W].map(\n        (x, k) =>\n          Math.floor(\n            (x + 2 * pad[k] - dil[k] * (kernel[k] - 1) - 1) / stride[k],\n          ) + 1,\n      );\n      check(positive(oh) && positive(ow), \"Kernel is larger than its input.\");\n      check(\n        O * oh * ow * R * S * (conv ? C : 1) <= 5e6,\n        \"Too many kernel applications for this viewer.\",\n      );\n      const dst = column([O, oh, ow], op, act);\n      for (let o = 0; o < O; o++)\n        for (let y = 0; y < oh; y++)\n          for (let x = 0; x < ow; x++) {\n            const v = dst.nodes[(o * oh + y) * ow + x];\n            v.bias = conv ? (b?.[o] ?? 0) : 0;\n            for (let c = conv ? 0 : o; c < (conv ? C : o + 1); c++)\n              for (let r = 0; r < R; r++)\n                for (let k = 0; k < S; k++) {\n                  const iy = y * stride[0] - pad[0] + r * dil[0],\n                    ix = x * stride[1] - pad[1] + k * dil[1];\n                  if (iy >= 0 && iy < H && ix >= 0 && ix < W)\n                    link(\n                      prev.nodes[(c * H + iy) * W + ix],\n                      v,\n                      conv\n                        ? w[o][c][r][k]\n                        : config.weight(R,S),\n                    );\n                }\n          }\n}\nregisterOperation(\"dense\", {build:buildDense, reduce:weightedSum});\nregisterOperation(\"add\", {build:buildAdd, reduce:weightedSum});\nregisterOperation(\"conv2d\", {build:c=>buildSpatial(c,{convolution:true}),reduce:weightedSum});\nregisterOperation(\"avgpool2d\", {build:c=>buildSpatial(c,{convolution:false,weight:(r,s)=>1/(r*s)}),reduce:weightedSum});\nregisterOperation(\"maxpool2d\", {build:c=>buildSpatial(c,{convolution:false,weight:()=>1}),reduce:maximum});\n\nfunction build(spec) {\n  const { shape, layers } = spec;\n  check(\n    Array.isArray(shape) &&\n      [1, 3].includes(shape.length) &&\n      shape.every(positive),\n    \"Input shape must be [features] or [channels, height, width].\",\n  );\n  check(\n    Array.isArray(layers) && layers.length > 0 && layers.length <= 512,\n    \"Choose a network with 1 to 512 layers.\",\n  );\n  const graph = [],\n    edges = [];\n  let count = 0;\n  function column(dims, op, activation = \"linear\") {\n    const n = sizeOf(dims);\n    count += n;\n    check(\n      count <= 50000,\n      \"Network exceeds 50,000 neurons. Use a smaller model.\",\n    );\n    check(\n      Object.hasOwn(acts, activation),\n      \"Unsupported activation \" + activation,\n    );\n    const layer = { dims, op, activation, index: graph.length, nodes: [] };\n    for (let j = 0; j < n; j++)\n      layer.nodes.push({\n        layer,\n        j,\n        incoming: [],\n        outgoing: [],\n        bias: 0,\n        value: 0,\n      });\n    graph.push(layer);\n    return layer;\n  }\n  function link(a, b, w) {\n    if (w === 0) return;\n    check(\n      edges.length < 500000,\n      \"Network exceeds 500,000 nonzero connections.\",\n    );\n    const edge = { a, b, w };\n    a.outgoing.push(edge);\n    b.incoming.push(edge);\n    edges.push(edge);\n  }\n  column(shape, \"input\");\n  for (const s of layers) {\n    const prev = graph.at(-1),\n      op = s.type,\n      act = s.activation ?? \"linear\";\n    getOperation(op).build({s,prev,graph,column,link,op,act});\n  }\n  const inputSize = graph[0].nodes.length;\n  check(\n    spec.sample == null || tensor(spec.sample, [inputSize]),\n    \"Sample must be a flat array matching the input size.\",\n  );\n  check(\n    spec.labels == null ||\n      (Array.isArray(spec.labels) &&\n        spec.labels.length === graph.at(-1).nodes.length &&\n        spec.labels.every((x) => typeof x === \"string\")),\n    \"Supply one text label per output.\",\n  );\n  return { spec, graph, edges, count, inputSize };\n}\n// Shared tensor trace: contiguous data with explicit shape, preserving backend precision.\nfunction tensorValue(shape,data) {\n check(sizeOf(shape)===data.length,\"Tensor shape mismatch\");\n return {shape,data};\n}\nfunction executeTensorGraph(graph,input,step) {\n const trace=[tensorValue(graph[0].dims,input)];\n for(let i=1;i<graph.length;i++) {\n   const layer=graph[i];\n   trace.push(tensorValue(layer.dims,step(layer,trace.map(t=>t.data))));\n }\n return trace.map(t=>t.data);\n}\nfunction forward(net, inputs) {\n  check(\n    tensor(inputs, [net.inputSize]),\n    \"Expected \" + net.inputSize + \" finite numbers.\",\n  );\n  // Stage the trace first so a bad input cannot corrupt an earlier run.\n  const values = executeTensorGraph(net.graph, inputs.slice(), (layer, values) => {\n    const act = layer.activation;\n    const operation = layer.index ? getOperation(layer.op) : null;\n    const out = layer.nodes.map((v) => {\n      if (!layer.index) return inputs[v.j];\n      const z = operation.reduce(v, values);\n      check(finite(z), \"Numerical overflow. Reduce the input magnitude.\");\n      return acts[act](z);\n    });\n    if (act === \"softmax\") {\n      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);\n      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);\n      out.forEach((x, i) => (out[i] = Math.exp(x - peak) / sum));\n    }\n    return out;\n  });\n  net.graph.forEach((layer, i) => {\n    layer.peak = values[i].reduce((a, b) => Math.max(a, Math.abs(b)), 0);\n    layer.nodes.forEach((v) => (v.value = values[i][v.j]));\n  });\n  net.peak = net.graph.reduce((p, l) => Math.max(p, l.peak), 0);\n  return values;\n}\n\n// Model plans keep parameter names separate from the operations absent in a state_dict.\nfunction planFor({ weights: w, manifest }, fileName) {\n  const keys = [...w.keys()];\n  const param = keys.filter(\n    (k) => k.endsWith(\".weight\") && w.get(k).shape.length >= 2,\n  );\n  const first = w.get(param[0]);\n  check(\n    first?.shape.length === 4,\n    \"Expected a CNN with a Conv2d weight as the first trained layer.\",\n  );\n  if (manifest) {\n    check(\n      manifest.version === 1 &&\n        Array.isArray(manifest.layers) &&\n        manifest.layers.length <= 256,\n      \"Unsupported FMRI architecture version.\",\n    );\n    return { mode: \"Saved architecture\", plan: manifest };\n  }\n  if (\n    w.has(\"layer1.0.conv1.weight\") &&\n    w.has(\"layer4.0.conv2.weight\") &&\n    w.has(\"fc.weight\")\n  ) {\n    const depths = [1, 2, 3, 4].map(\n      (i) =>\n        param.filter(\n          (k) => k.startsWith(\"layer\" + i + \".\") && k.endsWith(\".conv1.weight\"),\n        ).length,\n    );\n    const bottleneck = w.has(\"layer1.0.conv3.weight\");\n    const depth = depths.reduce((n, d) => n + d * (bottleneck ? 3 : 2), 2);\n    check(\n      [\n        [18, 34],\n        [50, 101],\n      ][+bottleneck].includes(depth) &&\n        first.shape[2] === 7 &&\n        first.shape[3] === 7,\n      \"Unsupported ResNet variant. Provide an explicit architecture.\",\n    );\n    const layers = [];\n    const conv = (\n      key,\n      bn,\n      stride,\n      padding,\n      activation = \"relu\",\n      source = layers.length,\n    ) =>\n      layers.push({\n        type: \"conv2d\",\n        key,\n        bn,\n        stride,\n        padding,\n        activation,\n        source,\n      });\n    conv(\"conv1\", \"bn1\", 2, 3);\n    layers.push({ type: \"maxpool2d\", kernel: 3, stride: 2, padding: 1 });\n    depths.forEach((n, i) => {\n      for (let j = 0; j < n; j++) {\n        const p = \"layer\" + (i + 1) + \".\" + j + \".\",\n          stride = i > 0 && j === 0 ? 2 : 1;\n        const src = layers.length;\n        conv(\n          p + \"conv1\",\n          p + \"bn1\",\n          bottleneck ? 1 : stride,\n          bottleneck ? 0 : 1,\n        );\n        conv(\n          p + \"conv2\",\n          p + \"bn2\",\n          bottleneck ? stride : 1,\n          1,\n          bottleneck ? \"relu\" : \"linear\",\n        );\n        if (bottleneck) conv(p + \"conv3\", p + \"bn3\", 1, 0, \"linear\");\n        const main = layers.length;\n        let shortcut = src;\n        if (w.has(p + \"downsample.0.weight\")) {\n          conv(\n            p + \"downsample.0\",\n            p + \"downsample.1\",\n            stride,\n            0,\n            \"linear\",\n            src,\n          );\n          shortcut = layers.length;\n        }\n        layers.push({\n          type: \"add\",\n          source: main,\n          from: shortcut,\n          activation: \"relu\",\n        });\n      }\n    });\n    layers.push({ type: \"globalavg\" }, { type: \"dense\", key: \"fc\" });\n    return {\n      mode: \"TorchVision ResNet-\" + depth + \" template\",\n      plan: {\n        shape: [first.shape[1], 224, 224],\n        layers,\n        normalization: first.shape[1] === 3 ? \"imagenet\" : \"unit\",\n      },\n    };\n  }\n  check(\n    !param.some((k) =>\n      /downsample|shortcut|branch|inception|\\.skip\\./i.test(k),\n    ),\n    \"Unrecognized branching CNN. Use an explicit FMRI architecture.\",\n  );\n  const rows = [];\n  for (const k of keys) {\n    if (!k.endsWith(\".weight\")) continue;\n    const key = k.slice(0, -7),\n      dims = w.get(k).shape;\n    if (\n      dims.length === 1 &&\n      w.has(key + \".running_mean\") &&\n      rows.length &&\n      !rows.at(-1).bn\n    ) {\n      rows.at(-1).bn = key;\n    } else {\n      check([2, 4].includes(dims.length), \"Unsupported parameter: \" + k);\n      rows.push({\n        type: dims.length === 4 ? \"conv2d\" : \"dense\",\n        key,\n        activation: \"relu\",\n      });\n    }\n  }\n  rows.at(-1).activation = \"linear\";\n  const convs = rows.filter((r) => r.type === \"conv2d\");\n  const dense = rows.find((r) => r.type === \"dense\");\n  const channels = first.shape[1];\n  // Rank a limited set of common configurations. Matching sizes cannot establish the architecture.\n  let best = null;\n  for (const side of channels === 1\n    ? [28, 32, 8, 64, 224]\n    : [32, 224, 64, 28, 8, 128]) {\n    for (const same of [false, true]) {\n      for (let n = 0; n <= Math.min(convs.length, 6); n++) {\n        let a = side,\n          b = side;\n        for (let i = 0; i < convs.length; i++) {\n          const [, , h, wid] = w.get(convs[i].key + \".weight\").shape;\n          a += 1 - h + (same ? 2 * Math.floor(h / 2) : 0);\n          b += 1 - wid + (same ? 2 * Math.floor(wid / 2) : 0);\n          if (i < n) {\n            a = Math.floor(a / 2);\n            b = Math.floor(b / 2);\n          }\n        }\n        if (\n          a < 1 ||\n          b < 1 ||\n          (dense &&\n            a * b * w.get(convs.at(-1).key + \".weight\").shape[0] !==\n              w.get(dense.key + \".weight\").shape[1])\n        )\n          continue;\n        const score =\n          Number(side === (channels === 1 ? 28 : 32)) * 6 +\n          Number(n === convs.length) * 3 +\n          Number(!same) +\n          Number(side === 8 && channels === 1 && first.shape[0] === 4) * 10;\n        if (!best || score > best.score) best = { side, same, n, score };\n      }\n    }\n  }\n  const { side, same, n } = best || {\n    side: channels === 1 ? 28 : 32,\n    same: false,\n    n: 0,\n  };\n  const layers = [];\n  rows.forEach((row, i) => {\n    if (row.type === \"conv2d\") {\n      row.stride = 1;\n      row.padding = same\n        ? Math.floor(w.get(row.key + \".weight\").shape[2] / 2)\n        : 0;\n    }\n    layers.push(row);\n    if (i < n) layers.push({ type: \"maxpool2d\", kernel: 2, stride: 2 });\n  });\n  return {\n    mode: \"Suggested sequential CNN\",\n    plan: { shape: [channels, side, side], layers, normalization: \"unit\" },\n  };\n}\n\nfunction compileCNN(weights, plan) {\n  const { shape, layers } = plan;\n  check(\n    Array.isArray(shape) &&\n      shape.length === 3 &&\n      shape.every(positive) &&\n      [1, 3].includes(shape[0]) &&\n      shape[1] <= 1024 &&\n      shape[2] <= 1024,\n    \"Use a 1 or 3 channel image up to 1024 \u00d7 1024.\",\n  );\n  check(\n    Array.isArray(layers) && layers.length && layers.length <= 256,\n    \"Expected 1\u2013256 operations.\",\n  );\n  const used = new Set(),\n    graph = [];\n  const get = (key, optional = false) => {\n    const t = weights.get(key);\n    check(t || optional, \"Missing parameter \" + key);\n    used.add(key);\n    return t;\n  };\n  const pair = (x, min = 1) => {\n    const a = Array.isArray(x) ? x : [x, x];\n    check(\n      a.length === 2 &&\n        a.every((t) => Number.isInteger(t) && t >= min && t <= 4096),\n      \"Invalid stride, padding or kernel size.\",\n    );\n    return a;\n  };\n  let count = 0,\n    connections = 0;\n  function col(dims, op, s = {}) {\n    const n = sizeOf(dims);\n    count += n;\n    check(\n      count <= 50000000 && dims.every(positive),\n      \"Invalid tensor dimensions or over 50 million activations.\",\n    );\n    const activation = s.activation ?? \"linear\";\n    check(\n      typeof activation === \"string\" &&\n        (activation !== \"softmax\" || dims.length === 1),\n      \"Softmax requires a vector.\",\n    );\n    check(\n      Object.hasOwn(acts, activation),\n      \"Unsupported activation \" + activation,\n    );\n    const l = {\n      index: graph.length,\n      op,\n      dims,\n      nodes: { length: n },\n      activation,\n      key: s.key || op,\n      parents: [],\n      children: [],\n      peak: 0,\n    };\n    graph.push(l);\n    return l;\n  }\n  col(shape, \"input\");\n  for (const s of layers) {\n    check(\n      s &&\n        typeof s.type === \"string\" &&\n        (s.key === undefined || typeof s.key === \"string\") &&\n        (s.bn === undefined || typeof s.bn === \"string\"),\n      \"Invalid layer or weight name.\",\n    );\n    const op = s.type,\n      p = graph[s.source ?? graph.length - 1];\n    check(p && Number.isInteger(p.index), \"Invalid input layer.\");\n    const [C, H, W] = p.dims;\n    let l;\n    l = getOperation(op).compileTensor({s,p,op,get,col,spatial,graph,pair,used,connect:n=>connections+=n});\n    function spatial(O, [R, S]) {\n      const [sy, sx] = pair(s.stride ?? (op === \"conv2d\" ? 1 : [R, S])),\n        [dy, dx] = pair(s.dilation ?? 1),\n        [py, px] = pair(s.padding ?? 0, 0);\n      check(py < R * dy && px < S * dx, \"Padding is too large.\");\n      const h = 1 + Math.floor((H + 2 * py - dy * (R - 1) - 1) / sy),\n        w = 1 + Math.floor((W + 2 * px - dx * (S - 1) - 1) / sx);\n      check(\n        R * S * (op === \"conv2d\" ? Math.max(C, O) : 1) <= 1000000,\n        \"Kernel too large to inspect in the viewer.\",\n      );\n      const dst = col([O, h, w], op, s);\n      Object.assign(dst, { sy, sx, dy, dx, py, px, R, S });\n      check(\n        h * R + w * S <= 5000000 && h <= 4096 && w <= 4096,\n        \"Spatial layer too large.\",\n      );\n      let ys = 0,\n        xs = 0;\n      for (let y = 0; y < h; y++)\n        for (let r = 0; r < R; r++) {\n          const v = y * sy + r * dy - py;\n          if (v >= 0 && v < H) ys++;\n        }\n      for (let x = 0; x < w; x++)\n        for (let r = 0; r < S; r++) {\n          const v = x * sx + r * dx - px;\n          if (v >= 0 && v < W) xs++;\n        }\n      connections += ys * xs * O * (op === \"conv2d\" ? C : 1);\n      check(\n        O * h * w * R * S * (op === \"conv2d\" ? C : 1) < 12e9,\n        \"Layer exceeds the browser compute limit.\",\n      );\n      return dst;\n    }\n    l.parents.unshift(p.index);\n    for (const i of l.parents) graph[i].children.push(l.index);\n    check(connections <= 15e9, \"Model exceeds the browser compute limit.\");\n  }\n  for (const k of weights.keys())\n    check(used.has(k), \"Unexpected tensor \" + k + \". Check the architecture.\");\n  check(\n    !plan.labels ||\n      (Array.isArray(plan.labels) &&\n        plan.labels.length === graph.at(-1).nodes.length &&\n        plan.labels.every((x) => typeof x === \"string\")),\n    \"Expected one label per output.\",\n  );\n  return { graph, count, inputSize: sizeOf(shape), connections };\n}\n\n// Execute in a worker. A single output channel is accumulated one filter coefficient at a time.\nfunction inferCNN(graph, values) {\n  return executeTensorGraph(graph, Float32Array.from(values), (l, results) => {\n    const p = graph[l.parents[0]],\n      a = results[p.index],\n      b = results[l.parents[1]];\n    const [O, h = 1, w = 1] = l.dims,\n      [C, H, W] = p.dims;\n    const out = new Float32Array(l.nodes.length);\n    const { sy, sx, dy, dx, px, py, R, S, op, weight } = l;\n    getOperation(op).forwardTensor({l,p,a,b,out});\n    const fn = acts[l.activation];\n    for (let j = 0; j < out.length; j++) {\n      const bn = l.bn?.[Math.floor(j / (h * w))];\n      out[j] = fn(bn ? out[j] * bn[0] + bn[1] : out[j]);\n      check(finite(out[j]), \"Non-finite output at \" + l.key);\n    }\n    if (l.activation === \"softmax\") {\n      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);\n      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);\n      for (let j = 0; j < out.length; j++)\n        out[j] = Math.exp(out[j] - peak) / sum;\n    }\n    return out;\n  });\n}\n\nfunction compileWeighted(ctx, dense) {\n const {s,p,op,get,col,spatial,used}=ctx; const [C]=p.dims; let l;\n       const weight = get(s.key + \".weight\"),\n        bias = get(s.key + \".bias\", true)?.data;\n      const [O, I, R, S] = weight.shape;\n      check(!bias || bias.length === O, \"Bias mismatch for \" + s.key);\n      if (dense) {\n        check(\n          weight.shape.length === 2 && I === p.nodes.length,\n          s.key +\n            \" expects \" +\n            I +\n            \" features, but the preceding layer produces \" +\n            p.nodes.length +\n            \". Check image size, pooling and padding.\",\n        );\n        l = col([O], op, s);\n        ctx.connect(O * I);\n      } else {\n        check(\n          p.dims.length === 3 && weight.shape.length === 4 && I === C,\n          \"Channel mismatch at \" +\n            s.key +\n            \". Grouped convolutions are unsupported.\",\n        );\n        l = spatial(O, [R, S]);\n      }\n      l.weight = weight.data;\n      l.bias = bias;\n      if (s.bn) {\n        const k = s.bn + \".\",\n          mean = get(k + \"running_mean\").data,\n          variance = get(k + \"running_var\").data;\n        const gamma = get(k + \"weight\").data,\n          beta = get(k + \"bias\").data;\n        check(\n          [mean, variance, gamma, beta].every((v) => v.length === O) &&\n            variance.every((x) => x >= 0),\n          \"Batch normalization shape mismatch.\",\n        );\n        used.add(k + \"num_batches_tracked\");\n        const eps = s.eps ?? 1e-5;\n        check(finite(eps) && eps > 0, \"Invalid batch normalization epsilon.\");\n        l.bn = Array.from(gamma, (g, i) => {\n          const gain = g / Math.sqrt(variance[i] + eps);\n          return [gain, beta[i] - mean[i] * gain];\n        });\n      }\n\n return l;\n}\nfunction compileAddTensor(ctx) {\n const {s,p,op,graph,col}=ctx; let l;\n       const q = graph[s.from];\n      check(\n        q && q !== p && q.dims.join() === p.dims.join(),\n        \"Residual shapes do not match.\",\n      );\n      l = col(p.dims, op, s);\n      l.parents.push(q.index);\n      ctx.connect(2 * p.nodes.length);\n\n return l;\n}\nfunction compilePoolTensor(ctx, global) {\n const {s,p,op,spatial,pair}=ctx; const [C,H,W]=p.dims;\n       check(\n        p.dims.length === 3 &&\n          [\"maxpool2d\", \"avgpool2d\", \"globalavg\"].includes(op),\n        \"Unsupported operation \" + op,\n      );\n      return spatial(C, global ? [H,W] : pair(s.kernel));\n\n}\nfunction denseTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      for (let o = 0; o < O; o++) {\n        let sum = l.bias?.[o] ?? 0;\n        for (let j = 0, k = o * a.length; j < a.length; j++)\n          sum += a[j] * weight[k + j];\n        out[o] = sum;\n      }\n\n}\nfunction addTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      for (let j = 0; j < a.length; j++) out[j] = a[j] + b[j];\n\n}\nfunction convTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      const acc = new Float64Array(h * w);\n      for (let o = 0; o < O; o++) {\n        acc.fill(l.bias?.[o] ?? 0);\n        for (let c = 0; c < C; c++)\n          for (let r = 0; r < R; r++)\n            for (let k = 0; k < S; k++) {\n              const coef = weight[((o * C + c) * R + r) * S + k];\n              if (coef === 0) continue;\n              const y0 = Math.max(0, Math.ceil((py - r * dy) / sy)),\n                y1 = Math.min(h, Math.ceil((H + py - r * dy) / sy));\n              const x0 = Math.max(0, Math.ceil((px - k * dx) / sx)),\n                x1 = Math.min(w, Math.ceil((W + px - k * dx) / sx));\n              for (let y = y0; y < y1; y++) {\n                let src =\n                  (c * H + y * sy + r * dy - py) * W + x0 * sx + k * dx - px;\n                for (let x = x0, j = y * w + x0; x < x1; x++, j++, src += sx)\n                  acc[j] += a[src] * coef;\n              }\n            }\n        out.set(acc, o * h * w);\n      }\n\n}\nfunction poolTensor(ctx, max) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      \n      for (let c = 0; c < C; c++)\n        for (let y = 0; y < h; y++)\n          for (let x = 0; x < w; x++) {\n            let v = max ? -Infinity : 0;\n            for (let r = 0; r < R; r++)\n              for (let k = 0; k < S; k++) {\n                const iy = y * sy - py + r * dy,\n                  ix = x * sx - px + k * dx;\n                if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;\n                const term = a[(c * H + iy) * W + ix];\n                v = max ? Math.max(v, term) : v + term;\n              }\n            out[(c * h + y) * w + x] = max ? v : v / (R * S);\n          }\n\n}\nfunction attachTensorOperation(name, compileTensor, forwardTensor) {\n const existing=operationRegistry.get(name);\n operationRegistry.set(name,Object.freeze({...existing,compileTensor,forwardTensor}));\n}\nattachTensorOperation(\"dense\",c=>compileWeighted(c,true),denseTensor);\nattachTensorOperation(\"add\",compileAddTensor,addTensor);\nattachTensorOperation(\"conv2d\",c=>compileWeighted(c,false),convTensor);\nattachTensorOperation(\"avgpool2d\",c=>compilePoolTensor(c,false),c=>poolTensor(c,false));\nattachTensorOperation(\"maxpool2d\",c=>compilePoolTensor(c,false),c=>poolTensor(c,true));\nattachTensorOperation(\"globalavg\",c=>compilePoolTensor(c,true),c=>poolTensor(c,false));\n\nonmessage=({data})=>{\n  try{\n    const trace=inferCNN(data.graph,data.input)\n    postMessage({trace},trace.map(x=>x.buffer))\n  }catch(e){postMessage({error:e.message})}\n}\n";
+const workerCode="// Every incoming link is used both for evaluation and for drawing.\nfunction check(ok, message) {\n  if (!ok) throw new Error(message);\n}\nconst finite = (x) => Number.isFinite(x);\nconst sizeOf = (dims) => dims.reduce((a, b) => a * b, 1);\nconst positive = (x) => Number.isInteger(x) && x >= 1 && x <= 100000;\nconst acts = {\n  linear: (x) => x,\n  relu: (x) => Math.max(x, 0),\n  sigmoid: (x) => 1 / (1 + Math.exp(-x)),\n  tanh: Math.tanh,\n  softmax: (x) => x,\n};\nfunction tensor(x, dims) {\n  if (!dims.length) return finite(x);\n  return (\n    Array.isArray(x) &&\n    x.length === dims[0] &&\n    x.every((row) => tensor(row, dims.slice(1)))\n  );\n}\n// Extensible operation registry for scalar graphs.\nconst operationRegistry = new Map();\nfunction registerOperation(name, handler) {\n  check(typeof name === \"string\" && name.length && !operationRegistry.has(name), \"Invalid or duplicate operation \" + name);\n  check(typeof handler.build === \"function\" && typeof handler.reduce === \"function\", \"Operation requires build and reduce\");\n  operationRegistry.set(name, Object.freeze({...handler}));\n}\nfunction getOperation(name) {\n  const handler = operationRegistry.get(name);\n  check(handler, \"Unsupported layer \" + name);\n  return handler;\n}\nfunction weightedSum(v, values) {\n  let z = v.bias;\n  for (const {a,w} of v.incoming) z += values[a.layer.index][a.j] * w;\n  return z;\n}\nfunction maximum(v, values) {\n  let z = -Infinity;\n  for (const {a,w} of v.incoming) z = Math.max(z, values[a.layer.index][a.j] * w);\n  return z;\n}\nfunction buildDense(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      const n = w?.length;\n      check(\n        positive(n) && tensor(w, [n, prev.nodes.length]),\n        \"Dense weights must be [outputs, inputs] at layer \" +\n          graph.length +\n          \".\",\n      );\n      check(\n        b === undefined || tensor(b, [n]),\n        \"Wrong bias length at layer \" + graph.length + \".\",\n      );\n      const dst = column([n], op, act);\n      dst.nodes.forEach((v, i) => {\n        v.bias = b?.[i] ?? 0;\n        w[i].forEach((x, j) => link(prev.nodes[j], v, x));\n      });\n\n}\nfunction buildAdd(context) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      const other = graph[s.from];\n      check(\n        Number.isInteger(s.from) &&\n          other &&\n          other !== prev &&\n          other.dims.join() === prev.dims.join(),\n        \"Add requires a matching earlier source layer.\",\n      );\n      column(prev.dims, op, act).nodes.forEach((v, i) => {\n        link(prev.nodes[i], v, 1);\n        link(other.nodes[i], v, 1);\n      });\n\n}\nfunction buildSpatial(context, config) { const {s,prev,graph,column,link,op,act}=context; const {weight:w,bias:b}=s;\n      check(prev.dims.length === 3, \"Spatial operations need [C,H,W] input.\");\n      const [C, H, W] = prev.dims,\n        conv = config.convolution;\n      const O = conv ? w?.length : C;\n      const kernel = conv\n        ? [w?.[0]?.[0]?.length, w?.[0]?.[0]?.[0]?.length]\n        : s.kernel;\n      const stride = s.stride ?? (conv ? [1, 1] : kernel),\n        pad = s.padding ?? [0, 0],\n        dil = s.dilation ?? [1, 1];\n      check(\n        [kernel, stride, dil].every(\n          (x) => Array.isArray(x) && x.length === 2 && x.every(positive),\n        ) && positive(O),\n        \"Use positive pairs for spatial sizes.\",\n      );\n      check(\n        tensor(pad, [2]) &&\n          pad.every((x) => Number.isInteger(x) && x >= 0 && x <= 10000),\n        \"Invalid padding.\",\n      );\n      check(\n        conv || (!pad.some(Boolean) && dil.every((d) => d === 1)),\n        \"Pool padding and dilation are unsupported.\",\n      );\n      const [R, S] = kernel;\n      if (conv)\n        check(\n          tensor(w, [O, C, R, S]) && (b === undefined || tensor(b, [O])),\n          \"Expected [out, in, height, width] kernels and one bias per output channel.\",\n        );\n      const [oh, ow] = [H, W].map(\n        (x, k) =>\n          Math.floor(\n            (x + 2 * pad[k] - dil[k] * (kernel[k] - 1) - 1) / stride[k],\n          ) + 1,\n      );\n      check(positive(oh) && positive(ow), \"Kernel is larger than its input.\");\n      check(\n        O * oh * ow * R * S * (conv ? C : 1) <= 5e6,\n        \"Too many kernel applications for this viewer.\",\n      );\n      const dst = column([O, oh, ow], op, act);\n      for (let o = 0; o < O; o++)\n        for (let y = 0; y < oh; y++)\n          for (let x = 0; x < ow; x++) {\n            const v = dst.nodes[(o * oh + y) * ow + x];\n            v.bias = conv ? (b?.[o] ?? 0) : 0;\n            for (let c = conv ? 0 : o; c < (conv ? C : o + 1); c++)\n              for (let r = 0; r < R; r++)\n                for (let k = 0; k < S; k++) {\n                  const iy = y * stride[0] - pad[0] + r * dil[0],\n                    ix = x * stride[1] - pad[1] + k * dil[1];\n                  if (iy >= 0 && iy < H && ix >= 0 && ix < W)\n                    link(\n                      prev.nodes[(c * H + iy) * W + ix],\n                      v,\n                      conv\n                        ? w[o][c][r][k]\n                        : config.weight(R,S),\n                    );\n                }\n          }\n}\nregisterOperation(\"dense\", {build:buildDense, reduce:weightedSum});\nregisterOperation(\"add\", {build:buildAdd, reduce:weightedSum});\nregisterOperation(\"conv2d\", {build:c=>buildSpatial(c,{convolution:true}),reduce:weightedSum});\nregisterOperation(\"avgpool2d\", {build:c=>buildSpatial(c,{convolution:false,weight:(r,s)=>1/(r*s)}),reduce:weightedSum});\nregisterOperation(\"maxpool2d\", {build:c=>buildSpatial(c,{convolution:false,weight:()=>1}),reduce:maximum});\n\nfunction build(spec) {\n  const { shape, layers } = spec;\n  check(\n    Array.isArray(shape) &&\n      [1, 3].includes(shape.length) &&\n      shape.every(positive),\n    \"Input shape must be [features] or [channels, height, width].\",\n  );\n  check(\n    Array.isArray(layers) && layers.length > 0 && layers.length <= 512,\n    \"Choose a network with 1 to 512 layers.\",\n  );\n  const graph = [],\n    edges = [];\n  let count = 0;\n  function column(dims, op, activation = \"linear\") {\n    const n = sizeOf(dims);\n    count += n;\n    check(\n      count <= 50000,\n      \"Network exceeds 50,000 neurons. Use a smaller model.\",\n    );\n    check(\n      Object.hasOwn(acts, activation),\n      \"Unsupported activation \" + activation,\n    );\n    const layer = { dims, op, activation, index: graph.length, nodes: [] };\n    for (let j = 0; j < n; j++)\n      layer.nodes.push({\n        layer,\n        j,\n        incoming: [],\n        outgoing: [],\n        bias: 0,\n        value: 0,\n      });\n    graph.push(layer);\n    return layer;\n  }\n  function link(a, b, w) {\n    if (w === 0) return;\n    check(\n      edges.length < 500000,\n      \"Network exceeds 500,000 nonzero connections.\",\n    );\n    const edge = { a, b, w };\n    a.outgoing.push(edge);\n    b.incoming.push(edge);\n    edges.push(edge);\n  }\n  column(shape, \"input\");\n  for (const s of layers) {\n    const prev = graph.at(-1),\n      op = s.type,\n      act = s.activation ?? \"linear\";\n    getOperation(op).build({s,prev,graph,column,link,op,act});\n  }\n  const inputSize = graph[0].nodes.length;\n  check(\n    spec.sample == null || tensor(spec.sample, [inputSize]),\n    \"Sample must be a flat array matching the input size.\",\n  );\n  check(\n    spec.labels == null ||\n      (Array.isArray(spec.labels) &&\n        spec.labels.length === graph.at(-1).nodes.length &&\n        spec.labels.every((x) => typeof x === \"string\")),\n    \"Supply one text label per output.\",\n  );\n  return { spec, graph, edges, count, inputSize };\n}\n// Shared tensor trace: contiguous data with explicit shape, preserving backend precision.\nfunction tensorValue(shape,data) {\n check(sizeOf(shape)===data.length,\"Tensor shape mismatch\");\n return {shape,data};\n}\nfunction executeTensorGraph(graph,input,step) {\n const trace=[tensorValue(graph[0].dims,input)];\n for(let i=1;i<graph.length;i++) {\n   const layer=graph[i];\n   trace.push(tensorValue(layer.dims,step(layer,trace.map(t=>t.data))));\n }\n return trace.map(t=>t.data);\n}\nfunction forward(net, inputs) {\n  check(\n    tensor(inputs, [net.inputSize]),\n    \"Expected \" + net.inputSize + \" finite numbers.\",\n  );\n  // Stage the trace first so a bad input cannot corrupt an earlier run.\n  const values = executeTensorGraph(net.graph, inputs.slice(), (layer, values) => {\n    const act = layer.activation;\n    const operation = layer.index ? getOperation(layer.op) : null;\n    const out = layer.nodes.map((v) => {\n      if (!layer.index) return inputs[v.j];\n      const z = operation.reduce(v, values);\n      check(finite(z), \"Numerical overflow. Reduce the input magnitude.\");\n      return acts[act](z);\n    });\n    if (act === \"softmax\") {\n      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);\n      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);\n      out.forEach((x, i) => (out[i] = Math.exp(x - peak) / sum));\n    }\n    return out;\n  });\n  net.graph.forEach((layer, i) => {\n    layer.peak = values[i].reduce((a, b) => Math.max(a, Math.abs(b)), 0);\n    layer.nodes.forEach((v) => (v.value = values[i][v.j]));\n  });\n  net.peak = net.graph.reduce((p, l) => Math.max(p, l.peak), 0);\n  return values;\n}\n\n// Model plans keep parameter names separate from the operations absent in a state_dict.\nfunction planFor({ weights: w, manifest }, fileName) {\n  const keys = [...w.keys()];\n  const param = keys.filter(\n    (k) => k.endsWith(\".weight\") && w.get(k).shape.length >= 2,\n  );\n  const first = w.get(param[0]);\n  if (manifest) {\n    check(\n      manifest.version === 1 &&\n        Array.isArray(manifest.layers) &&\n        manifest.layers.length <= 256,\n      \"Unsupported FMRI architecture version.\",\n    );\n    return { mode: \"Saved architecture\", plan: manifest };\n  }\n  const packed = keys.find(k => /(^|\\.)in_proj_weight$/.test(k));\n  if (packed) {\n    const prefix = packed.slice(0, -\"in_proj_weight\".length);\n    const key = prefix.replace(/\\.$/, \"\");\n    const E = w.get(packed).shape[1];\n    const fields = [\"in_proj_weight\", \"in_proj_bias\", \"out_proj.weight\", \"out_proj.bias\"];\n    check(positive(E) && keys.every(k => k.startsWith(prefix) && fields.includes(k.slice(prefix.length))),\n      \"For a larger network, include an fmri_json architecture or export one attention module.\");\n    return { mode: \"PyTorch self-attention\", plan: {\n      shape: [4, E], layers: [{ type: \"multihead_attention\", key, causal: false }],\n    } };\n  }\n  check(\n    first?.shape.length === 4,\n    \"Expected a CNN with a Conv2d weight as the first trained layer.\",\n  );\n  if (\n    w.has(\"layer1.0.conv1.weight\") &&\n    w.has(\"layer4.0.conv2.weight\") &&\n    w.has(\"fc.weight\")\n  ) {\n    const depths = [1, 2, 3, 4].map(\n      (i) =>\n        param.filter(\n          (k) => k.startsWith(\"layer\" + i + \".\") && k.endsWith(\".conv1.weight\"),\n        ).length,\n    );\n    const bottleneck = w.has(\"layer1.0.conv3.weight\");\n    const depth = depths.reduce((n, d) => n + d * (bottleneck ? 3 : 2), 2);\n    check(\n      [\n        [18, 34],\n        [50, 101],\n      ][+bottleneck].includes(depth) &&\n        first.shape[2] === 7 &&\n        first.shape[3] === 7,\n      \"Unsupported ResNet variant. Provide an explicit architecture.\",\n    );\n    const layers = [];\n    const conv = (\n      key,\n      bn,\n      stride,\n      padding,\n      activation = \"relu\",\n      source = layers.length,\n    ) =>\n      layers.push({\n        type: \"conv2d\",\n        key,\n        bn,\n        stride,\n        padding,\n        activation,\n        source,\n      });\n    conv(\"conv1\", \"bn1\", 2, 3);\n    layers.push({ type: \"maxpool2d\", kernel: 3, stride: 2, padding: 1 });\n    depths.forEach((n, i) => {\n      for (let j = 0; j < n; j++) {\n        const p = \"layer\" + (i + 1) + \".\" + j + \".\",\n          stride = i > 0 && j === 0 ? 2 : 1;\n        const src = layers.length;\n        conv(\n          p + \"conv1\",\n          p + \"bn1\",\n          bottleneck ? 1 : stride,\n          bottleneck ? 0 : 1,\n        );\n        conv(\n          p + \"conv2\",\n          p + \"bn2\",\n          bottleneck ? stride : 1,\n          1,\n          bottleneck ? \"relu\" : \"linear\",\n        );\n        if (bottleneck) conv(p + \"conv3\", p + \"bn3\", 1, 0, \"linear\");\n        const main = layers.length;\n        let shortcut = src;\n        if (w.has(p + \"downsample.0.weight\")) {\n          conv(\n            p + \"downsample.0\",\n            p + \"downsample.1\",\n            stride,\n            0,\n            \"linear\",\n            src,\n          );\n          shortcut = layers.length;\n        }\n        layers.push({\n          type: \"add\",\n          source: main,\n          from: shortcut,\n          activation: \"relu\",\n        });\n      }\n    });\n    layers.push({ type: \"globalavg\" }, { type: \"dense\", key: \"fc\" });\n    return {\n      mode: \"TorchVision ResNet-\" + depth + \" template\",\n      plan: {\n        shape: [first.shape[1], 224, 224],\n        layers,\n        normalization: first.shape[1] === 3 ? \"imagenet\" : \"unit\",\n      },\n    };\n  }\n  check(\n    !param.some((k) =>\n      /downsample|shortcut|branch|inception|\\.skip\\./i.test(k),\n    ),\n    \"Unrecognized branching CNN. Use an explicit FMRI architecture.\",\n  );\n  const rows = [];\n  for (const k of keys) {\n    if (!k.endsWith(\".weight\")) continue;\n    const key = k.slice(0, -7),\n      dims = w.get(k).shape;\n    if (\n      dims.length === 1 &&\n      w.has(key + \".running_mean\") &&\n      rows.length &&\n      !rows.at(-1).bn\n    ) {\n      rows.at(-1).bn = key;\n    } else {\n      check([2, 4].includes(dims.length), \"Unsupported parameter: \" + k);\n      rows.push({\n        type: dims.length === 4 ? \"conv2d\" : \"dense\",\n        key,\n        activation: \"relu\",\n      });\n    }\n  }\n  rows.at(-1).activation = \"linear\";\n  const convs = rows.filter((r) => r.type === \"conv2d\");\n  const dense = rows.find((r) => r.type === \"dense\");\n  const channels = first.shape[1];\n  // Rank a limited set of common configurations. Matching sizes cannot establish the architecture.\n  let best = null;\n  for (const side of channels === 1\n    ? [28, 32, 8, 64, 224]\n    : [32, 224, 64, 28, 8, 128]) {\n    for (const same of [false, true]) {\n      for (let n = 0; n <= Math.min(convs.length, 6); n++) {\n        let a = side,\n          b = side;\n        for (let i = 0; i < convs.length; i++) {\n          const [, , h, wid] = w.get(convs[i].key + \".weight\").shape;\n          a += 1 - h + (same ? 2 * Math.floor(h / 2) : 0);\n          b += 1 - wid + (same ? 2 * Math.floor(wid / 2) : 0);\n          if (i < n) {\n            a = Math.floor(a / 2);\n            b = Math.floor(b / 2);\n          }\n        }\n        if (\n          a < 1 ||\n          b < 1 ||\n          (dense &&\n            a * b * w.get(convs.at(-1).key + \".weight\").shape[0] !==\n              w.get(dense.key + \".weight\").shape[1])\n        )\n          continue;\n        const score =\n          Number(side === (channels === 1 ? 28 : 32)) * 6 +\n          Number(n === convs.length) * 3 +\n          Number(!same) +\n          Number(side === 8 && channels === 1 && first.shape[0] === 4) * 10;\n        if (!best || score > best.score) best = { side, same, n, score };\n      }\n    }\n  }\n  const { side, same, n } = best || {\n    side: channels === 1 ? 28 : 32,\n    same: false,\n    n: 0,\n  };\n  const layers = [];\n  rows.forEach((row, i) => {\n    if (row.type === \"conv2d\") {\n      row.stride = 1;\n      row.padding = same\n        ? Math.floor(w.get(row.key + \".weight\").shape[2] / 2)\n        : 0;\n    }\n    layers.push(row);\n    if (i < n) layers.push({ type: \"maxpool2d\", kernel: 2, stride: 2 });\n  });\n  return {\n    mode: \"Suggested sequential CNN\",\n    plan: { shape: [channels, side, side], layers, normalization: \"unit\" },\n  };\n}\n\nfunction compileCNN(weights, plan) {\n  const { shape, layers } = plan;\n  check(\n    Array.isArray(shape) && shape.every(positive) && (\n      (shape.length === 2 && shape.every(n => n <= 4096)) ||\n      (shape.length === 3 && [1, 3].includes(shape[0]) &&\n        shape[1] <= 1024 && shape[2] <= 1024)),\n    \"Use [tokens, features] up to 4096 \u00d7 4096 or a 1 or 3 channel image up to 1024 \u00d7 1024.\",\n  );\n  check(\n    Array.isArray(layers) && layers.length && layers.length <= 256,\n    \"Expected 1\u2013256 operations.\",\n  );\n  const used = new Set(),\n    graph = [];\n  const get = (key, optional = false) => {\n    const t = weights.get(key);\n    check(t || optional, \"Missing parameter \" + key);\n    used.add(key);\n    return t;\n  };\n  const pair = (x, min = 1) => {\n    const a = Array.isArray(x) ? x : [x, x];\n    check(\n      a.length === 2 &&\n        a.every((t) => Number.isInteger(t) && t >= min && t <= 4096),\n      \"Invalid stride, padding or kernel size.\",\n    );\n    return a;\n  };\n  let count = 0,\n    connections = 0;\n  function col(dims, op, s = {}) {\n    const n = sizeOf(dims);\n    count += n;\n    check(\n      count <= 50000000 && dims.every(positive),\n      \"Invalid tensor dimensions or over 50 million activations.\",\n    );\n    const activation = s.activation ?? \"linear\";\n    check(\n      typeof activation === \"string\" &&\n        (activation !== \"softmax\" || dims.length === 1),\n      \"Softmax requires a vector.\",\n    );\n    check(\n      Object.hasOwn(acts, activation),\n      \"Unsupported activation \" + activation,\n    );\n    const l = {\n      index: graph.length,\n      op,\n      dims,\n      nodes: { length: n },\n      activation,\n      key: s.key || op,\n      parents: [],\n      children: [],\n      peak: 0,\n    };\n    graph.push(l);\n    return l;\n  }\n  // Plans refer to logical outputs even when an operation emits intermediate stages.\n  const outputs = [col(shape, \"input\")];\n  for (const s of layers) {\n    check(\n      s &&\n        typeof s.type === \"string\" &&\n        (s.key === undefined || typeof s.key === \"string\") &&\n        (s.bn === undefined || typeof s.bn === \"string\"),\n      \"Invalid layer or weight name.\",\n    );\n    const op = s.type,\n      p = outputs[s.source ?? outputs.length - 1];\n    check(p && Number.isInteger(p.index), \"Invalid input layer.\");\n    const [C, H, W] = p.dims;\n    const start = graph.length;\n    const { compileTensor } = getOperation(op);\n    check(compileTensor, \"Unsupported tensor operation \" + op);\n    const result = compileTensor({s, p, op, get, col, spatial, graph, outputs, pair, used,\n      connect: n => connections += n});\n    outputs.push(result);\n    function spatial(O, [R, S]) {\n      const [sy, sx] = pair(s.stride ?? (op === \"conv2d\" ? 1 : [R, S])),\n        [dy, dx] = pair(s.dilation ?? 1),\n        [py, px] = pair(s.padding ?? 0, 0);\n      check(py < R * dy && px < S * dx, \"Padding is too large.\");\n      const h = 1 + Math.floor((H + 2 * py - dy * (R - 1) - 1) / sy),\n        w = 1 + Math.floor((W + 2 * px - dx * (S - 1) - 1) / sx);\n      check(\n        R * S * (op === \"conv2d\" ? Math.max(C, O) : 1) <= 1000000,\n        \"Kernel too large to inspect in the viewer.\",\n      );\n      const dst = col([O, h, w], op, s);\n      Object.assign(dst, { sy, sx, dy, dx, py, px, R, S });\n      check(\n        h * R + w * S <= 5000000 && h <= 4096 && w <= 4096,\n        \"Spatial layer too large.\",\n      );\n      let ys = 0,\n        xs = 0;\n      for (let y = 0; y < h; y++)\n        for (let r = 0; r < R; r++) {\n          const v = y * sy + r * dy - py;\n          if (v >= 0 && v < H) ys++;\n        }\n      for (let x = 0; x < w; x++)\n        for (let r = 0; r < S; r++) {\n          const v = x * sx + r * dx - px;\n          if (v >= 0 && v < W) xs++;\n        }\n      connections += ys * xs * O * (op === \"conv2d\" ? C : 1);\n      check(\n        O * h * w * R * S * (op === \"conv2d\" ? C : 1) < 12e9,\n        \"Layer exceeds the browser compute limit.\",\n      );\n      return dst;\n    }\n    for (let i = start; i < graph.length; i++) {\n      const l = graph[i];\n      l.parents.unshift(i === start ? p.index : i - 1);\n      for (const parent of l.parents) graph[parent].children.push(i);\n    }\n    check(connections <= 15e9, \"Model exceeds the browser compute limit.\");\n  }\n  for (const k of weights.keys())\n    check(used.has(k), \"Unexpected tensor \" + k + \". Check the architecture.\");\n  check(\n    !plan.labels ||\n      (Array.isArray(plan.labels) &&\n        plan.labels.length === graph.at(-1).nodes.length &&\n        plan.labels.every((x) => typeof x === \"string\")),\n    \"Expected one label per output.\",\n  );\n  return { graph, count, inputSize: sizeOf(shape), connections };\n}\n\n// Execute in a worker. A single output channel is accumulated one filter coefficient at a time.\nfunction inferCNN(graph, values) {\n  return executeTensorGraph(graph, Float32Array.from(values), (l, results) => {\n    const p = graph[l.parents[0]],\n      a = results[p.index],\n      b = results[l.parents[1]];\n    const [O, h = 1, w = 1] = l.dims,\n      [C, H, W] = p.dims;\n    const out = new Float32Array(l.nodes.length);\n    const { sy, sx, dy, dx, px, py, R, S, op, weight } = l;\n    getOperation(op).forwardTensor({l,p,a,b,out});\n    const fn = acts[l.activation];\n    for (let j = 0; j < out.length; j++) {\n      const bn = l.bn?.[Math.floor(j / (h * w))];\n      out[j] = fn(bn ? out[j] * bn[0] + bn[1] : out[j]);\n      check(finite(out[j]), \"Non-finite output at \" + l.key);\n    }\n    if (l.activation === \"softmax\") {\n      const peak = out.reduce((a, b) => Math.max(a, b), -Infinity);\n      const sum = out.reduce((s, x) => s + Math.exp(x - peak), 0);\n      for (let j = 0; j < out.length; j++)\n        out[j] = Math.exp(out[j] - peak) / sum;\n    }\n    return out;\n  });\n}\n\nfunction compileWeighted(ctx, dense) {\n const {s,p,op,get,col,spatial,used}=ctx; const [C]=p.dims; let l;\n       const weight = get(s.key + \".weight\"),\n        bias = get(s.key + \".bias\", true)?.data;\n      const [O, I, R, S] = weight.shape;\n      check(!bias || bias.length === O, \"Bias mismatch for \" + s.key);\n      if (dense) {\n        check(\n          weight.shape.length === 2 && I === p.nodes.length,\n          s.key +\n            \" expects \" +\n            I +\n            \" features, but the preceding layer produces \" +\n            p.nodes.length +\n            \". Check image size, pooling and padding.\",\n        );\n        l = col([O], op, s);\n        ctx.connect(O * I);\n      } else {\n        check(\n          p.dims.length === 3 && weight.shape.length === 4 && I === C,\n          \"Channel mismatch at \" +\n            s.key +\n            \". Grouped convolutions are unsupported.\",\n        );\n        l = spatial(O, [R, S]);\n      }\n      l.weight = weight.data;\n      l.bias = bias;\n      if (s.bn) {\n        const k = s.bn + \".\",\n          mean = get(k + \"running_mean\").data,\n          variance = get(k + \"running_var\").data;\n        const gamma = get(k + \"weight\").data,\n          beta = get(k + \"bias\").data;\n        check(\n          [mean, variance, gamma, beta].every((v) => v.length === O) &&\n            variance.every((x) => x >= 0),\n          \"Batch normalization shape mismatch.\",\n        );\n        used.add(k + \"num_batches_tracked\");\n        const eps = s.eps ?? 1e-5;\n        check(finite(eps) && eps > 0, \"Invalid batch normalization epsilon.\");\n        l.bn = Array.from(gamma, (g, i) => {\n          const gain = g / Math.sqrt(variance[i] + eps);\n          return [gain, beta[i] - mean[i] * gain];\n        });\n      }\n\n return l;\n}\nfunction compileAddTensor(ctx) {\n const {s,p,op,outputs,col}=ctx; let l;\n       const q = outputs[s.from];\n      check(\n        q && q !== p && q.dims.join() === p.dims.join(),\n        \"Residual shapes do not match.\",\n      );\n      l = col(p.dims, op, s);\n      l.parents.push(q.index);\n      ctx.connect(2 * p.nodes.length);\n\n return l;\n}\nfunction compilePoolTensor(ctx, global) {\n const {s,p,op,spatial,pair}=ctx; const [C,H,W]=p.dims;\n       check(\n        p.dims.length === 3 &&\n          [\"maxpool2d\", \"avgpool2d\", \"globalavg\"].includes(op),\n        \"Unsupported operation \" + op,\n      );\n      return spatial(C, global ? [H,W] : pair(s.kernel));\n\n}\nfunction denseTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      for (let o = 0; o < O; o++) {\n        let sum = l.bias?.[o] ?? 0;\n        for (let j = 0, k = o * a.length; j < a.length; j++)\n          sum += a[j] * weight[k + j];\n        out[o] = sum;\n      }\n\n}\nfunction addTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      for (let j = 0; j < a.length; j++) out[j] = a[j] + b[j];\n\n}\nfunction convTensor(ctx) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      const acc = new Float64Array(h * w);\n      for (let o = 0; o < O; o++) {\n        acc.fill(l.bias?.[o] ?? 0);\n        for (let c = 0; c < C; c++)\n          for (let r = 0; r < R; r++)\n            for (let k = 0; k < S; k++) {\n              const coef = weight[((o * C + c) * R + r) * S + k];\n              if (coef === 0) continue;\n              const y0 = Math.max(0, Math.ceil((py - r * dy) / sy)),\n                y1 = Math.min(h, Math.ceil((H + py - r * dy) / sy));\n              const x0 = Math.max(0, Math.ceil((px - k * dx) / sx)),\n                x1 = Math.min(w, Math.ceil((W + px - k * dx) / sx));\n              for (let y = y0; y < y1; y++) {\n                let src =\n                  (c * H + y * sy + r * dy - py) * W + x0 * sx + k * dx - px;\n                for (let x = x0, j = y * w + x0; x < x1; x++, j++, src += sx)\n                  acc[j] += a[src] * coef;\n              }\n            }\n        out.set(acc, o * h * w);\n      }\n\n}\nfunction poolTensor(ctx, max) { const {l,p,a,b,out}=ctx; const [O,h=1,w=1]=l.dims,[C,H,W]=p.dims; const {sy,sx,dy,dx,px,py,R,S,weight}=l;\n\n      \n      for (let c = 0; c < C; c++)\n        for (let y = 0; y < h; y++)\n          for (let x = 0; x < w; x++) {\n            let v = max ? -Infinity : 0;\n            for (let r = 0; r < R; r++)\n              for (let k = 0; k < S; k++) {\n                const iy = y * sy - py + r * dy,\n                  ix = x * sx - px + k * dx;\n                if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;\n                const term = a[(c * H + iy) * W + ix];\n                v = max ? Math.max(v, term) : v + term;\n              }\n            out[(c * h + y) * w + x] = max ? v : v / (R * S);\n          }\n\n}\nfunction attachTensorOperation(name, compileTensor, forwardTensor) {\n const existing=operationRegistry.get(name);\n operationRegistry.set(name,Object.freeze({...existing,compileTensor,forwardTensor}));\n}\nattachTensorOperation(\"dense\",c=>compileWeighted(c,true),denseTensor);\nattachTensorOperation(\"add\",compileAddTensor,addTensor);\nattachTensorOperation(\"conv2d\",c=>compileWeighted(c,false),convTensor);\nattachTensorOperation(\"avgpool2d\",c=>compilePoolTensor(c,false),c=>poolTensor(c,false));\nattachTensorOperation(\"maxpool2d\",c=>compilePoolTensor(c,false),c=>poolTensor(c,true));\nattachTensorOperation(\"globalavg\",c=>compilePoolTensor(c,true),c=>poolTensor(c,false));\n\n// One logical self-attention operation expands into four inspectable trace entries.\n// Sequences are [tokens, embedding]. Images keep CHW storage at both boundaries.\nfunction compileAttention({ s, p, get, col, connect }) {\n  const image = p.dims.length === 3;\n  check(image || p.dims.length === 2, \"Attention needs token embeddings or a feature map.\");\n  const [T, E] = image ? [p.dims[1] * p.dims[2], p.dims[0]] : p.dims;\n  const H = s.num_heads;\n  check(positive(H) && E % H === 0, \"Head count must be a positive divisor of embedding width \" + E + \".\");\n  check(T <= 4096 && E <= 4096, \"Attention supports at most 4,096 tokens and 4,096 features.\");\n  check(s.causal === undefined || typeof s.causal === \"boolean\", \"Use true or false for causal attention.\");\n  check(!s.bn, \"Batch normalization cannot be fused into attention.\");\n  const D = E / H, causal = s.causal ?? false;\n  const pairs = causal ? T * (T + 1) / 2 : T * T;\n  const work = 4 * T * E * E + 2 * E * pairs;\n  check(work < 12e9, \"Attention exceeds the browser compute limit. Reduce the token count.\");\n  connect(work);\n\n  const prefix = s.key ? s.key + \".\" : \"\";\n  function param(name, dims, optional = false) {\n    const t = get(prefix + name, optional);\n    if (!t) return;\n    check(t.shape.join() === dims.join() && t.data.length === sizeOf(dims),\n      prefix + name + \" must have shape [\" + dims.join(\", \") + \"].\");\n    return t.data;\n  }\n  const attention = { T, E, H, D, causal, image, name: s.key || \"Self-attention\" };\n  function stage(dims, op, key, activation) {\n    const l = col(dims, op, {key, activation});\n    l.attention = attention;\n    return l;\n  }\n  const qkv = stage([3, T, E], \"mha_qkv\", \"Projections\");\n  qkv.weight = param(\"in_proj_weight\", [3 * E, E]);\n  qkv.bias = param(\"in_proj_bias\", [3 * E], true);\n  stage([H, T, T], \"mha_scores\", \"Attention\");\n  const mix = stage([H, T, D], \"mha_mix\", \"Head outputs\");\n  mix.parents.push(qkv.index); // V also feeds the weighted sum directly.\n  const out = stage(p.dims, \"multihead_attention\", \"Output projection\", s.activation);\n  out.weight = param(\"out_proj.weight\", [E, E]);\n  out.bias = param(\"out_proj.bias\", [E], true);\n  return out;\n}\n\nfunction projectQKV({ l, a, out }) {\n  const { T, E, image } = l.attention;\n  for (let t = 0; t < T; t++)\n    for (let o = 0; o < 3 * E; o++) {\n      let sum = l.bias?.[o] ?? 0;\n      for (let e = 0; e < E; e++)\n        sum += l.weight[o * E + e] * a[image ? e * T + t : t * E + e];\n      out[(Math.floor(o / E) * T + t) * E + o % E] = sum;\n    }\n}\n\nfunction attentionScores({ l, a, out }) {\n  const { T, E, H, D, causal } = l.attention;\n  const scale = 1 / Math.sqrt(D);\n  for (let h = 0; h < H; h++)\n    for (let q = 0; q < T; q++) {\n      const row = (h * T + q) * T, end = causal ? q + 1 : T;\n      const qi = q * E + h * D;\n      let peak = -Infinity;\n      for (let k = 0; k < end; k++) {\n        const ki = (T + k) * E + h * D;\n        let dot = 0;\n        for (let d = 0; d < D; d++) dot += a[qi + d] * a[ki + d];\n        out[row + k] = dot * scale;\n        peak = Math.max(peak, out[row + k]);\n      }\n      // Normalize over keys within this query and head. Masked entries stay zero.\n      let sum = 0;\n      for (let k = 0; k < end; k++)\n        sum += out[row + k] = Math.exp(out[row + k] - peak);\n      for (let k = 0; k < end; k++) out[row + k] /= sum;\n    }\n}\n\nfunction mixValues({ l, a, b, out }) {\n  const { T, E, H, D, causal } = l.attention;\n  for (let h = 0; h < H; h++)\n    for (let q = 0; q < T; q++)\n      for (let d = 0; d < D; d++) {\n        let sum = 0;\n        for (let k = 0; k < (causal ? q + 1 : T); k++)\n          sum += a[(h * T + q) * T + k] * b[(2 * T + k) * E + h * D + d];\n        out[(h * T + q) * D + d] = sum;\n      }\n}\n\nfunction projectHeads({ l, a, out }) {\n  const { T, E, D, image } = l.attention;\n  for (let t = 0; t < T; t++)\n    for (let o = 0; o < E; o++) {\n      let sum = l.bias?.[o] ?? 0;\n      for (let e = 0; e < E; e++)\n        sum += l.weight[o * E + e] * a[(Math.floor(e / D) * T + t) * D + e % D];\n      out[image ? o * T + t : t * E + o] = sum;\n    }\n}\n\nattachTensorOperation(\"mha_qkv\", null, projectQKV);\nattachTensorOperation(\"mha_scores\", null, attentionScores);\nattachTensorOperation(\"mha_mix\", null, mixValues);\nattachTensorOperation(\"multihead_attention\", compileAttention, projectHeads);\n\nonmessage=({data})=>{\n  try{\n    const trace=inferCNN(data.graph,data.input)\n    postMessage({trace},trace.map(x=>x.buffer))\n  }catch(e){postMessage({error:e.message})}\n}\n";
 const $ = (id) => document.getElementById(id);
 const paths = {
   nodes:
@@ -2731,6 +3232,8 @@ function title(i) {
   return i === 0 ? "Input layer" : i === end() ? "Output layer" : "Hidden " + i;
 }
 function describe(l) {
+  if (l.attention) return attentionCaption(l);
+  if (l.dims.length === 2) return l.dims[0] + " tokens × " + l.dims[1] + " features";
   const op = {
     conv2d: "Conv2D",
     avgpool2d: "Avg pool",
@@ -3118,7 +3621,8 @@ function inspect() {
     titleEl = document.createElement("strong"),
     close = document.createElement("button");
   row.className = "row";
-  titleEl.textContent = v.kernel ? "Kernel weight" : title(i) + " · #" + (v.j + 1);
+  titleEl.textContent = v.kernel ? "Kernel weight" :
+    l.attention ? l.key : title(i) + " · #" + (v.j + 1);
   close.className = "plain";
   close.innerHTML = icon("close");
   close.ariaLabel = "Close inspector";
@@ -3136,24 +3640,31 @@ function inspect() {
     line("Row, column", [v.row + 1, v.col + 1].join(", "));
     return;
   }
-  line(
-    "Activation",
-    progress >= i && (!net.cnn || net.ready) ? fmt(v.value) : "Pending",
-  );
-  if (net.cnn && i) line("Layer", l.key);
-  if (l.bn) line("Batch norm", "Inference");
-  line(
-    "Operation",
-    l.op + (l.activation === "linear" ? "" : " / " + l.activation),
-  );
-  if (l.dims.length === 3) {
-    const [, h, w] = l.dims;
+  if (l.attention) {
+    inspectAttention(v, line, panel, net.ready && progress >= i);
+    if (l.op === "mha_scores" || l.op === "mha_mix") return;
+  } else {
     line(
-      "Channel, row, col",
-      [Math.floor(v.j / h / w), Math.floor(v.j / w) % h, v.j % w].join(", "),
+      "Activation",
+      progress >= i && (!net.cnn || net.ready) ? fmt(v.value) : "Pending",
     );
+    if (net.cnn && i) line("Layer", l.key);
+    if (l.bn) line("Batch norm", "Inference");
+    line(
+      "Operation",
+      l.op + (l.activation === "linear" ? "" : " / " + l.activation),
+    );
+    if (l.dims.length === 3) {
+      const [, h, w] = l.dims;
+      line(
+        "Channel, row, col",
+        [Math.floor(v.j / h / w), Math.floor(v.j / w) % h, v.j % w].join(", "),
+      );
+    }
+    if (["dense", "conv2d"].includes(l.op)) line("Bias", fmt(v.bias));
+    if (l.dims.length === 2)
+      line("Token, feature", [Math.floor(v.j / l.dims[1]) + 1, v.j % l.dims[1] + 1].join(", "));
   }
-  if (["dense", "conv2d"].includes(l.op)) line("Bias", fmt(v.bias));
   line("Incoming", v.incoming.length);
   line("Outgoing", v.outgoing.length);
   if (i && v.incoming.length) {
@@ -3180,7 +3691,7 @@ function inspect() {
 }
 function play(on) {
   if (on && net.cnn && !net.ready) {
-    notice("Upload an image or edit the input before playing.");
+    notice(net.spec.shape.length === 2 ? "Enter embeddings and press Run." : "Upload an image or edit the input before playing.");
     return;
   }
   cancelAnimationFrame(frame);
@@ -3419,7 +3930,12 @@ function draftValues(values) {
       ? ""
       : Array.from(draft, (x) => Number(x.toPrecision(8))).join(", ");
   $("numbers").placeholder =
-    "Image ready. Paste " + draft.length + " numbers here to replace it.";
+    "Input ready. Paste " + draft.length + " numbers here to replace it.";
+  if (net.spec.shape.length === 2 && draft.length <= 16384) {
+    const [tokens, width] = net.spec.shape;
+    $("numbers").value = Array.from({length: tokens}, (_, i) =>
+      Array.from(draft.slice(i * width, (i + 1) * width)).join(", ")).join("\n");
+  }
   if (isImage()) bitmap(pad, draft);
   $("dialogError").textContent = "";
 }
@@ -3447,7 +3963,9 @@ function openEditor() {
     "]. " +
     (isImage()
       ? "Draw in white or load a cropped image. Pixel values range from 0 to 1 in channel-first order."
-      : "Paste " + net.inputSize + " numbers or a JSON array.");
+      : net.spec.shape.length === 2
+        ? "Enter one row per token, with " + net.spec.shape[1] + " features per row. You can also paste a JSON matrix."
+        : "Paste " + net.inputSize + " numbers or a JSON array.");
   draftValues(inputs);
   $("edit").showModal();
 }
@@ -3537,7 +4055,10 @@ function loadModel(index, animate = true) {
   fields();
   resize();
   play(animate);
-  if (net.cnn)
+  if (net.cnn && net.spec.shape.length === 2) {
+    if (net.spec.sample) runCNN(inputs);
+    else openEditor();
+  } else if (net.cnn)
     notice(
       net.spec.sample
         ? "CNN ready. Press Run for the sample or choose Upload image."
@@ -3564,9 +4085,10 @@ $("file").onchange = async (e) => {
       return;
     }
     check(file.size < 32 * 1024 * 1024, "File exceeds 32 MiB.");
-    const model = JSON.parse(await file.text());
+    let model = JSON.parse(await file.text());
     model.name = String(model.name || file.name);
     delete model.cnn;
+    if (model.state_dict) model = tensorModel(model);
     const i = examples.length;
     examples.push(model);
     $("models").add(new Option(model.name, i));
@@ -3582,7 +4104,10 @@ $("file").onchange = async (e) => {
     notice("Could not load model. " + err.message);
   }
 };
-loadModel(0, false);
+function startViewer() {
+  const demo = new URLSearchParams(location.search).get("model");
+  loadModel(demo === "attention" ? examples.length - 1 : 0, false);
+}
 window.addEventListener("resize", resize);
 
 let pending, job;
@@ -3612,12 +4137,19 @@ function renderReview() {
   const head = table.insertRow();
   for (const label of editable
     ? ["Layer / weights", "Stride", "Padding", "Activation", "Pool after"]
+    : pending.sequence ? ["Operation", "Dimensions", "Mode"]
     : ["Operation", "Weights or kernel", "Activation"])
     cell(head, label, "th");
 
   for (const [i, s] of plan.layers.entries()) {
     if (editable && !s.key) continue;
     const row = table.insertRow();
+    if (s.type === "multihead_attention") {
+      cell(row, s.key || "Self-attention");
+      cell(row, s.num_heads ? s.num_heads + " heads" : "Set heads above");
+      cell(row, s.causal ? "Causal" : "Full attention");
+      continue;
+    }
     const w = weights.get(s.key + ".weight");
     const name = s.key || s.type,
       shape = w?.shape.join(" × ") ?? (s.kernel ? String(s.kernel) : "—");
@@ -3702,36 +4234,58 @@ async function reviewCNN(file) {
   $("layerTable").parentElement.hidden = false;
   const state = readPth(await file.arrayBuffer());
   const { plan, mode } = planFor(state, file.name);
-  check(
-    Array.isArray(plan.shape) &&
-      plan.shape.length === 3 &&
-      plan.shape.every(positive) &&
-      [1, 3].includes(plan.shape[0]),
-    "Missing channel-first image shape.",
-  );
-  pending = { plan, mode, weights: state.weights, name: file.name };
-  $("cnnName").textContent =
-    file.name +
-    " · " +
-    plan.shape[0] +
-    " input channel" +
-    (plan.shape[0] === 1 ? "" : "s");
-  $("review").textContent =
-    mode +
-    ". " +
-    (mode.startsWith("Suggested")
-      ? "Weights do not specify the full network. Check the layer order, image size, stride, padding, activations and pooling against your model."
-      : "Verify this matches the model used to train the checkpoint.");
-  $("height").value = plan.shape[1];
-  $("width").value = plan.shape[2];
-  $("normalization").value = plan.normalization || "unit";
-  $("mean").value = (
-    plan.mean || Array(plan.shape[0] === 3 ? 3 : 1).fill(0)
-  ).join(", ");
-  $("std").value = (
-    plan.std || Array(plan.shape[0] === 3 ? 3 : 1).fill(1)
-  ).join(", ");
-  $("normalization").onchange();
+  const sequence = plan.shape?.length === 2;
+  check(Array.isArray(plan.shape) && plan.shape.every(positive) &&
+    (sequence || (plan.shape.length === 3 && [1, 3].includes(plan.shape[0]))),
+    "Missing image or sequence shape.");
+  const standalone = sequence && plan.layers.length === 1 &&
+    plan.layers[0]?.type === "multihead_attention";
+  pending = { plan, mode, weights: state.weights, name: file.name, sequence, standalone };
+  $("modelHeading").textContent = sequence ? "Load sequence weights" : "Load CNN weights";
+  $("confirmCNN").textContent = sequence ? "Load model" : "Load CNN";
+  $("sequenceSettings").hidden = !sequence;
+  $("imageSettings").hidden = sequence;
+  $("customNorm").hidden = true;
+  if (sequence) {
+    $("cnnName").textContent = file.name + " · " + plan.shape[1] + " features per token";
+    $("review").textContent = mode === "PyTorch self-attention"
+      ? "Enter the trained head count and choose the mask. Set the number of input tokens, then paste their embeddings."
+      : "Check the token count and attention settings against your model.";
+    $("tokenCount").value = plan.shape[0];
+    $("headLabel").hidden = $("maskLabel").hidden = !standalone;
+    $("headCount").value = plan.layers[0]?.num_heads ?? "";
+    $("maskType").value = plan.layers[0]?.causal ? "causal" : "full";
+    $("headCount").oninput = $("maskType").onchange = () => {
+      if (!pending?.standalone) return;
+      $("cnnError").textContent = "";
+      plan.layers[0].num_heads = $("headCount").valueAsNumber || undefined;
+      plan.layers[0].causal = $("maskType").value === "causal";
+      renderReview();
+    };
+  } else {
+    $("cnnName").textContent =
+      file.name +
+      " · " +
+      plan.shape[0] +
+      " input channel" +
+      (plan.shape[0] === 1 ? "" : "s");
+    $("review").textContent =
+      mode +
+      ". " +
+      (mode.startsWith("Suggested")
+        ? "Weights do not specify the full network. Check the layer order, image size, stride, padding, activations and pooling against your model."
+        : "Verify this matches the model used to train the checkpoint.");
+    $("height").value = plan.shape[1];
+    $("width").value = plan.shape[2];
+    $("normalization").value = plan.normalization || "unit";
+    $("mean").value = (
+      plan.mean || Array(plan.shape[0] === 3 ? 3 : 1).fill(0)
+    ).join(", ");
+    $("std").value = (
+      plan.std || Array(plan.shape[0] === 3 ? 3 : 1).fill(1)
+    ).join(", ");
+    $("normalization").onchange();
+  }
   $("advanced").open = false;
   $("cnnError").textContent = "";
   renderReview();
@@ -3744,6 +4298,7 @@ $("cnnDialog").onclose = () => (pending = null);
 $("advanced").ontoggle = () => {
   const useJSON = $("advanced").open;
   $("layerTable").parentElement.hidden = useJSON;
+  $("headLabel").hidden = $("maskLabel").hidden = useJSON || !pending?.standalone;
   if (!pending || useJSON) return;
   try {
     const layers = JSON.parse($("plan").value);
@@ -3751,6 +4306,11 @@ $("advanced").ontoggle = () => {
       check(Array.isArray(layers), "Expected a JSON list of layers.");
       pending.mode = "Custom";
       pending.plan.layers = layers;
+      pending.standalone = pending.sequence && layers.length === 1 &&
+        layers[0]?.type === "multihead_attention";
+      $("headLabel").hidden = $("maskLabel").hidden = !pending.standalone;
+      $("headCount").value = layers[0]?.num_heads ?? "";
+      $("maskType").value = layers[0]?.causal ? "causal" : "full";
       renderReview();
     }
   } catch (err) {
@@ -3779,16 +4339,16 @@ function normalization(plan) {
 }
 $("confirmCNN").onclick = () => {
   try {
-    const { weights, mode, name } = pending;
+    const { weights, mode, name, sequence } = pending;
     const plan = {
       ...pending.plan,
-      shape: [
+      shape: sequence ? [$("tokenCount").valueAsNumber, pending.plan.shape[1]] : [
         pending.plan.shape[0],
         $("height").valueAsNumber,
         $("width").valueAsNumber,
       ],
       layers: JSON.parse($("plan").value),
-      normalization: $("normalization").value,
+      normalization: sequence ? "unit" : $("normalization").value,
     };
     const numbers = (id) =>
       $(id)
@@ -3796,7 +4356,8 @@ $("confirmCNN").onclick = () => {
         .map((x) => Number(x.trim()));
     plan.mean = numbers("mean");
     plan.std = numbers("std");
-    normalization(plan);
+    if (!sequence) normalization(plan);
+    if (sequence && plan.shape[0] !== pending.plan.shape[0]) delete plan.sample;
     const labels =
       plan.labels ??
       (mode.startsWith("TorchVision") &&
@@ -3806,7 +4367,7 @@ $("confirmCNN").onclick = () => {
     if (plan.sample != null)
       check(
         tensor(plan.sample, [sizeOf(plan.shape)]),
-        "Sample length must match the image dimensions.",
+        "Sample length must match the input dimensions.",
       );
     const next = {
       cnn: true,
@@ -3835,7 +4396,9 @@ $("confirmCNN").onclick = () => {
 };
 function runCNN(values) {
   const target = net;
-  const [mean, std] = normalization(net.spec.plan);
+  const sequence = net.spec.shape.length === 2;
+  $("busyMsg").textContent = sequence ? "Running sequence…" : "Running CNN…";
+  const [mean, std] = sequence ? [[0], [1]] : normalization(net.spec.plan);
   const stride = net.inputSize / mean.length;
   const normalized = Float32Array.from(values, (x, i) => {
     const c = Math.floor(i / stride);
@@ -3950,6 +4513,8 @@ async function imageValues(file, model) {
     );
   });
 }
+
+startViewer();
 
 </script>
   </body>

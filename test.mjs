@@ -190,3 +190,62 @@ test("checkpoint kernels use the actual input channels and row-major weights", (
   assert.deepEqual([hit.kernel.filter, hit.kernel.channel, hit.row, hit.col, hit.value],
     [2, 2, 1, 2, -21]);
 });
+
+const attentionRuntime = new Function(
+  ["engine.js", "cnn.js", "attention.js", "attention-view.js", "spatial.js"]
+    .map(read).join("\n") + `
+    let net;
+    return { tensorModel, planFor, compileCNN, inferCNN, adjacentCNN,
+      useGraph: graph => net = {graph} };
+  `,
+)();
+function exampleAttention() {
+  return attentionRuntime.tensorModel(JSON.parse(read("attention-example.json")));
+}
+
+test("attention partitions heads and keeps query softmax stable under large logits", () => {
+  const { weights, plan, sample } = exampleAttention();
+  const { compileCNN, inferCNN } = attentionRuntime;
+  const { graph, count } = compileCNN(weights, plan);
+  assert.equal(count, 128);
+  const trace = inferCNN(graph, sample);
+  assert.deepEqual(graph.map(l => l.op), ["input", "mha_qkv", "mha_scores", "mha_mix", "multihead_attention"]);
+  // Token one matches token three in head one and token two in head two.
+  assert.ok(trace[2][2] > trace[2][1]);
+  assert.ok(trace[2][17] > trace[2][18]);
+  const scores = inferCNN(graph, sample.map(x => 1000 * x))[2];
+  for (let i = 0; i < scores.length; i += 4)
+    assert.ok(Math.abs(scores.slice(i, i + 4).reduce((a,b) => a+b, 0) - 1) < 1e-6);
+});
+
+test("causal attention excludes future tokens and links agree in both directions", () => {
+  const { weights, plan, sample } = exampleAttention();
+  const { compileCNN, inferCNN, useGraph, adjacentCNN } = attentionRuntime;
+  plan.layers[0].causal = true;
+  const { graph } = compileCNN(weights, plan);
+  const trace = inferCNN(graph, sample);
+  assert.deepEqual([...trace[2].slice(0, 4)], [1, 0, 0, 0]);
+  const changed = inferCNN(graph, sample.map((x, i) => i < 12 ? x : -5));
+  assert.deepEqual(changed.at(-1).slice(0, 12), trace.at(-1).slice(0, 12));
+  useGraph(graph);
+  const incoming = [], outgoing = [];
+  for (const l of graph) for (let j = 0; j < l.nodes.length; j++) {
+    adjacentCNN(l, j, true, (src, i, w) => incoming.push([src.index, i, l.index, j, w]));
+    adjacentCNN(l, j, false, (dst, i, w) => outgoing.push([l.index, j, dst.index, i, w]));
+  }
+  assert.deepEqual(incoming.sort(), outgoing.sort());
+});
+
+test("attention import requires valid heads, dimensions, and bounded trace size", () => {
+  const { weights, plan } = exampleAttention();
+  const { compileCNN, planFor } = attentionRuntime;
+  const raw = planFor({ weights }).plan;
+  assert.throws(() => compileCNN(weights, raw), /Head count/);
+  raw.layers[0].num_heads = 3;
+  assert.throws(() => compileCNN(weights, raw), /divisor/);
+  raw.layers[0].num_heads = 4;
+  raw.shape[0] = 4096;
+  assert.throws(() => compileCNN(weights, raw), /50 million/);
+  weights.get("out_proj.weight").shape = [2, 8];
+  assert.throws(() => compileCNN(weights, plan), /out_proj.weight/);
+});

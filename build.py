@@ -9,9 +9,11 @@ def read(file):
     return (root/file).read_text(encoding="utf8")
 
 
-code = "\n".join(read(x+".js") for x in ["engine","checkpoint","cnn","spatial","kernels"])
+runtime = "\n".join(read(x+".js") for x in ["engine", "checkpoint", "cnn", "attention"])
+code = runtime + "\n" + "\n".join(read(x+".js") for x in ["spatial", "kernels", "attention-view"])
 code += "\nconst examples=" + read("models.json").replace("<","\\u003c") + ";\n"
-worker = read("engine.js")+"\n"+read("cnn.js")+'''
+code += "examples.push(tensorModel(" + read("attention-example.json").replace("<","\\u003c") + "));\n"
+worker = "\n".join(read(x+".js") for x in ["engine", "cnn", "attention"]) +'''
 onmessage=({data})=>{
   try{
     const trace=inferCNN(data.graph,data.input)
@@ -20,5 +22,5 @@ onmessage=({data})=>{
 }
 '''
 code += read("categories.js")+"\nconst workerCode="+json.dumps(worker)+";\n"
-code += read("viewer.js")+"\n"+read("import.js")
+code += read("viewer.js")+"\n"+read("import.js")+"\nstartViewer();\n"
 (root/"index.html").write_text(read("viewer.html").replace("<!--SCRIPTS-->", "<script>\n"+code+"\n</script>"), encoding="utf8")

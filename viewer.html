@@ -383,6 +383,29 @@
         color: var(--muted);
         font-size: 13px;
       }
+      #inspect .attention-key {
+        display: grid;
+        grid-template-columns: 36px 1fr 50px;
+        gap: 6px;
+        align-items: center;
+        width: 100%;
+        height: 27px;
+        padding: 0 5px;
+        border: none;
+        border-radius: 6px;
+        color: #476080;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      #inspect .attention-key[aria-pressed=true], #inspect .attention-key:hover {
+        background: #edf5ff;
+        color: var(--blue);
+      }
+      #inspect .attention-key span {
+        height: 6px;
+        border-radius: 5px;
+        background: linear-gradient(90deg, #ef6057 var(--amount), #e3ebf5 var(--amount));
+      }
       #inspect strong {
         font-size: 14px;
       }
@@ -898,7 +921,7 @@
         </form>
         <div
           class="legend"
-          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending. Kernel colors show signed weights scaled separately for each convolution."
+          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending. Attention probabilities use a fixed scale from 0 to 1. Kernel colors show signed weights scaled separately for each convolution."
         >
           <strong>Activation</strong><small>Negative</small>
           <div class="ramp"></div>
@@ -1000,7 +1023,7 @@
     <input type="file" hidden id="uploadImage" accept="image/*" />
     <dialog id="cnnDialog">
       <div class="row">
-        <h2>Load CNN weights</h2>
+        <h2 id="modelHeading">Load CNN weights</h2>
         <div class="push"></div>
         <button class="plain" id="dismiss" aria-label="Close model settings">
           <i data-i="close"></i>
@@ -1008,7 +1031,7 @@
       </div>
       <p id="cnnName"></p>
       <p id="review"></p>
-      <div class="grid">
+      <div id="imageSettings" class="grid">
         <label
           >Height<input id="height" type="number" min="1" max="1024"
         /></label>
@@ -1025,6 +1048,14 @@
           </select></label
         >
       </div>
+      <div id="sequenceSettings" class="grid" hidden>
+        <label>Tokens<input id="tokenCount" type="number" min="1" max="4096" /></label>
+        <label id="headLabel">Heads<input id="headCount" type="number" min="1" max="4096" placeholder="Required" /></label>
+        <label id="maskLabel">Attention mask<select id="maskType">
+          <option value="full">Full attention</option>
+          <option value="causal">Causal</option>
+        </select></label>
+      </div>
       <div id="customNorm" hidden>
         <label>Mean, comma separated<input id="mean" /></label
         ><label>Standard deviation, comma separated<input id="std" /></label>
@@ -1040,7 +1071,7 @@
         <textarea
           id="plan"
           rows="8"
-          aria-label="CNN architecture JSON"
+          aria-label="Model architecture JSON"
         ></textarea>
       </details>
       <p id="cnnError" role="alert"></p>

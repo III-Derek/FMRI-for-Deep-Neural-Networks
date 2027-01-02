@@ -22,7 +22,7 @@ process.stdout.write(JSON.stringify(inferCNN(graph, input).map(a=>Array.from(a))
 
 
 def run_js(path):
-    src = "\n".join((ROOT/f"{name}.js").read_text() for name in ("engine", "checkpoint", "cnn"))
+    src = "\n".join((ROOT/f"{name}.js").read_text() for name in ("engine", "checkpoint", "cnn", "attention"))
     return json.loads(subprocess.check_output(["node", "-e", src+JS, str(path)]))
 
 
@@ -49,3 +49,47 @@ class ViewerTests(unittest.TestCase):
                     self.assertEqual(len(trace), len(expected))
                     for actual, ref in zip(trace, expected):
                         torch.testing.assert_close(torch.tensor(actual), ref.flatten(), atol=1e-6, rtol=1e-5)
+
+    def test_attention(self):
+        from export_model import export_attention
+        torch.manual_seed(11)
+        tokens, features = 5, 12
+        x = (torch.arange(tokens * features) % 239 / 239.).reshape(tokens, features)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"attention.pth"
+            for heads, causal, bias in [(1, False, True), (3, False, False), (4, True, True)]:
+                with self.subTest(heads=heads, causal=causal, bias=bias):
+                    layer = nn.MultiheadAttention(features, heads, bias=bias).eval()
+                    if bias:
+                        with torch.no_grad():
+                            layer.in_proj_bias.normal_()
+                            layer.out_proj.bias.normal_()
+                    export_attention(layer, x, path, causal=causal)
+                    mask = torch.ones(tokens, tokens, dtype=torch.bool).triu(1) if causal else None
+                    out, probs = layer(x, x, x, attn_mask=mask, average_attn_weights=False)
+                    qkv = nn.functional.linear(x, layer.in_proj_weight, layer.in_proj_bias)
+                    qkv = qkv.view(tokens, 3, features).transpose(0, 1)
+                    values = qkv[2].reshape(tokens, heads, features // heads).transpose(0, 1)
+                    trace = run_js(path)
+                    self.assertEqual(len(trace), 5)
+                    for actual, ref in zip(trace, (x, qkv, probs, probs @ values, out)):
+                        torch.testing.assert_close(torch.tensor(actual), ref.flatten(), atol=1e-6, rtol=1e-5)
+
+    def test_spatial_attention_residual(self):
+        torch.manual_seed(9)
+        conv = nn.Conv2d(3, 6, 2)
+        attn = nn.MultiheadAttention(6, 2).eval()
+        layers = [dict(type="conv2d", key="conv"),
+                  dict(type="multihead_attention", key="attn", num_heads=2),
+                  {"type": "add", "from": 1}]
+        weights = nn.ModuleDict({"conv": conv, "attn": attn}).state_dict()
+        plan = dict(version=1, shape=[3, 3, 4], layers=layers)
+        x = (torch.arange(36) / 239.).reshape(1, 3, 3, 4)
+        z = conv(x).flatten(2).transpose(1, 2)[0]
+        y, probs = attn(z, z, z, average_attn_weights=False)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"hybrid.pth"
+            torch.save(dict(state_dict=weights, fmri_json=json.dumps(plan)), path)
+            trace = run_js(path)
+            for index, ref in [(3, probs), (5, y.T), (6, (y + z).T)]:
+                torch.testing.assert_close(torch.tensor(trace[index]), ref.flatten(), atol=1e-6, rtol=1e-5)
