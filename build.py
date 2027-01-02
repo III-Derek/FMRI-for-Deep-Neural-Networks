@@ -9,11 +9,12 @@ def read(file):
     return (root/file).read_text(encoding="utf8")
 
 
-runtime = "\n".join(read(x+".js") for x in ["engine", "checkpoint", "cnn", "attention"])
-code = runtime + "\n" + "\n".join(read(x+".js") for x in ["spatial", "kernels", "attention-view"])
+runtime = "\n".join(read(x+".js") for x in ["engine", "checkpoint", "cnn", "attention", "normalization"])
+code = runtime + "\n" + "\n".join(read(x+".js") for x in ["spatial", "kernels", "attention-view", "normalization-view"])
 code += "\nconst examples=" + read("models.json").replace("<","\\u003c") + ";\n"
-code += "examples.push(tensorModel(" + read("attention-example.json").replace("<","\\u003c") + "));\n"
-worker = "\n".join(read(x+".js") for x in ["engine", "cnn", "attention"]) +'''
+for file in ["attention-example.json", "normalization-example.json"]:
+    code += "examples.push(tensorModel(" + read(file).replace("<","\\u003c") + "));\n"
+worker = "\n".join(read(x+".js") for x in ["engine", "cnn", "attention", "normalization"]) +'''
 onmessage=({data})=>{
   try{
     const trace=inferCNN(data.graph,data.input)

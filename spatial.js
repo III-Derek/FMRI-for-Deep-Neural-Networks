@@ -81,6 +81,12 @@ function adjacentCNN(l, j, incoming, visit) {
       const emit = (k, w) => {
         if (w !== 0) visit(incoming ? a : b, k, w);
       };
+      if (b.norm) {
+        // Each feature contributes to the same group's shared statistics.
+        const start = j - j % b.norm.size;
+        for (let i = 0; i < b.norm.size; i++) emit(start + i, null);
+        continue;
+      }
       if (b.attention) {
         adjacentAttention(a, b, j, incoming, emit);
         continue;
@@ -235,7 +241,8 @@ function drawCNN() {
         disc(x1 + (x2 - x1) * (progress - i + 1), 0, 3 / scale, "#1764ee");
     }
     if (cx + scale * (l.x + 150) < 0 || cx + scale * (l.x - 150) > W) continue;
-    const name = l.index === 0 ? "Input" : l.index === end() && !l.attention ? "Output" : l.key;
+    const name = l.norm ? normNames[l.op] : l.index === 0 ? "Input"
+      : l.index === end() && !l.attention ? "Output" : l.key;
     drawHeadLabels(l);
     const font = Math.min(
       18 / scale,
@@ -314,6 +321,21 @@ function drawCNN() {
     ctx.lineWidth = 1.1 / scale;
     ctx.strokeStyle = edges.length > 120 ? "#1764ee36" : "#1560cdb0";
     for (const e of edges) {
+      if (e.b.layer.norm) {
+        // Group members share statistics. Mark them without drawing a bundle
+        // of fictitious weighted connections across other activation maps.
+        const member = e.a === focus ? e.b : e.a;
+        const r = member.r;
+        if (r * scale >= 3) {
+          ctx.beginPath();
+          ctx.arc(member.x, member.y, r + Math.min(2 / scale, r * 0.23), 0, TAU);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = "#1764eea0";
+          ctx.fillRect(member.x - r, member.y - r, r * 2, r * 2);
+        }
+        continue;
+      }
       ctx.beginPath();
       ctx.moveTo(e.a.x, e.a.y);
       ctx.lineTo(e.b.x, e.b.y);

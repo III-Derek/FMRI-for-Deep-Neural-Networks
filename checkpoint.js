@@ -319,7 +319,8 @@ function readPth(buffer) {
           obj.get("model_state_dict") ??
           obj.get("model") ??
           obj;
-        check(root instanceof Map && root.size, fail);
+        // A manifest may describe a parameter-free LayerNorm or RMSNorm.
+        check(root instanceof Map && (root.size || typeof obj.get("fmri_json") === "string"), fail);
         const weights = new Map();
         for (const [k, v] of root) {
           check(

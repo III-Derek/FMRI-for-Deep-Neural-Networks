@@ -1,0 +1,15 @@
+{
+  "name": "LayerNorm vs RMSNorm",
+  "shape": [4, 4],
+  "sample": [
+    -1, 0, 1, 2,
+     1, 2, 3, 4,
+     2, 2, 2, 2,
+    -2, -1, 1, 2
+  ],
+  "layers": [
+    {"type": "layernorm", "normalized_shape": [4], "eps": 0.00001},
+    {"type": "rmsnorm", "normalized_shape": [4], "eps": 0.00001, "source": 0}
+  ],
+  "state_dict": {}
+}

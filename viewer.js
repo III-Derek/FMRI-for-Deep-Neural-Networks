@@ -65,6 +65,7 @@ function title(i) {
   return i === 0 ? "Input layer" : i === end() ? "Output layer" : "Hidden " + i;
 }
 function describe(l) {
+  if (l.norm) return normCaption(l);
   if (l.attention) return attentionCaption(l);
   if (l.dims.length === 2) return l.dims[0] + " tokens × " + l.dims[1] + " features";
   const op = {
@@ -411,7 +412,7 @@ function draw() {
     (100 * progress) / end() +
     "%, #e0e9f5 0)";
   const i = Math.floor(progress);
-  $("stage").textContent = net.cnn
+  $("stage").textContent = net.graph[i].norm ? normNames[net.graph[i].op] : net.cnn
     ? i === 0
       ? "Input"
       : net.graph[i].key.slice(0, 24)
@@ -455,7 +456,7 @@ function inspect() {
     close = document.createElement("button");
   row.className = "row";
   titleEl.textContent = v.kernel ? "Kernel weight" :
-    l.attention ? l.key : title(i) + " · #" + (v.j + 1);
+    l.norm ? normNames[l.op] : l.attention ? l.key : title(i) + " · #" + (v.j + 1);
   close.className = "plain";
   close.innerHTML = icon("close");
   close.ariaLabel = "Close inspector";
@@ -471,6 +472,10 @@ function inspect() {
     line("Filter", v.kernel.filter);
     line("Input channel", v.kernel.channel);
     line("Row, column", [v.row + 1, v.col + 1].join(", "));
+    return;
+  }
+  if (l.norm) {
+    inspectNorm(v, line, progress >= i && (!net.cnn || net.ready));
     return;
   }
   if (l.attention) {
@@ -921,6 +926,7 @@ $("file").onchange = async (e) => {
     let model = JSON.parse(await file.text());
     model.name = String(model.name || file.name);
     delete model.cnn;
+    if (model.shape?.length === 2 && !model.state_dict) model.state_dict = {};
     if (model.state_dict) model = tensorModel(model);
     const i = examples.length;
     examples.push(model);
@@ -939,6 +945,9 @@ $("file").onchange = async (e) => {
 };
 function startViewer() {
   const demo = new URLSearchParams(location.search).get("model");
-  loadModel(demo === "attention" ? examples.length - 1 : 0, false);
+  const demos = { attention: "multihead_attention", normalization: "layernorm" };
+  const index = demo && Object.hasOwn(demos, demo)
+    ? examples.findIndex(m => m.plan?.layers[0]?.type === demos[demo]) : 0;
+  loadModel(Math.max(0, index), false);
 }
 window.addEventListener("resize", resize);

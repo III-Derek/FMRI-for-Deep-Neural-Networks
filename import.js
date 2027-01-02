@@ -25,6 +25,7 @@ function renderReview() {
   const head = table.insertRow();
   for (const label of editable
     ? ["Layer / weights", "Stride", "Padding", "Activation", "Pool after"]
+    : mode === "Normalization weights" ? ["Operation", "Features", "Epsilon"]
     : pending.sequence ? ["Operation", "Dimensions", "Mode"]
     : ["Operation", "Weights or kernel", "Activation"])
     cell(head, label, "th");
@@ -32,6 +33,10 @@ function renderReview() {
   for (const [i, s] of plan.layers.entries()) {
     if (editable && !s.key) continue;
     const row = table.insertRow();
+    if (Object.hasOwn(normNames, s.type) || s.type === "choose_norm") {
+      reviewNorm(row, s, pending);
+      continue;
+    }
     if (s.type === "multihead_attention") {
       cell(row, s.key || "Self-attention");
       cell(row, s.num_heads ? s.num_heads + " heads" : "Set heads above");
@@ -138,7 +143,9 @@ async function reviewCNN(file) {
     $("cnnName").textContent = file.name + " · " + plan.shape[1] + " features per token";
     $("review").textContent = mode === "PyTorch self-attention"
       ? "Enter the trained head count and choose the mask. Set the number of input tokens, then paste their embeddings."
-      : "Check the token count and attention settings against your model.";
+      : mode === "Normalization weights"
+        ? "Check the normalization type and token count. Leave epsilon blank for the PyTorch float32 default."
+        : "Check the token count and layer settings against your model.";
     $("tokenCount").value = plan.shape[0];
     $("headLabel").hidden = $("maskLabel").hidden = !standalone;
     $("headCount").value = plan.layers[0]?.num_heads ?? "";
@@ -238,6 +245,9 @@ $("confirmCNN").onclick = () => {
       layers: JSON.parse($("plan").value),
       normalization: sequence ? "unit" : $("normalization").value,
     };
+    check(Array.isArray(plan.layers), "Expected a JSON list of layers.");
+    check(!plan.layers.some(s => s?.type === "choose_norm"),
+      "Choose LayerNorm or RMSNorm. A scale vector alone can represent either one.");
     const numbers = (id) =>
       $(id)
         .value.split(",")

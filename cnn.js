@@ -14,6 +14,8 @@ function planFor({ weights: w, manifest }, fileName) {
     );
     return { mode: "Saved architecture", plan: manifest };
   }
+  const norm = normPlan(w);
+  if (norm) return norm;
   const packed = keys.find(k => /(^|\.)in_proj_weight$/.test(k));
   if (packed) {
     const prefix = packed.slice(0, -"in_proj_weight".length);

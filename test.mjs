@@ -192,7 +192,7 @@ test("checkpoint kernels use the actual input channels and row-major weights", (
 });
 
 const attentionRuntime = new Function(
-  ["engine.js", "cnn.js", "attention.js", "attention-view.js", "spatial.js"]
+  ["engine.js", "cnn.js", "attention.js", "normalization.js", "attention-view.js", "spatial.js"]
     .map(read).join("\n") + `
     let net;
     return { tensorModel, planFor, compileCNN, inferCNN, adjacentCNN,
@@ -248,4 +248,50 @@ test("attention import requires valid heads, dimensions, and bounded trace size"
   assert.throws(() => compileCNN(weights, raw), /50 million/);
   weights.get("out_proj.weight").shape = [2, 8];
   assert.throws(() => compileCNN(weights, plan), /out_proj.weight/);
+});
+
+test("LayerNorm centers each token while RMSNorm preserves constant rows", () => {
+  const { tensorModel, compileCNN, inferCNN } = attentionRuntime;
+  const { plan, weights, sample } = tensorModel(JSON.parse(read("normalization-example.json")));
+  const { graph } = compileCNN(weights, plan);
+  const [, ln, rms] = inferCNN(graph, sample);
+  assert.deepEqual(ln.slice(0, 4), ln.slice(4, 8));
+  assert.notDeepEqual(rms.slice(0, 4), rms.slice(4, 8));
+  assert.deepEqual([...ln.slice(8, 12)], [0, 0, 0, 0]);
+  assert.ok(Math.abs(rms[8] - 1) < 2e-6);
+  assert.deepEqual(ln.slice(12), rms.slice(12));
+  for (const layer of inferCNN(graph, sample.map(() => 0)))
+    assert.ok(layer.every(x => x === 0));
+});
+
+test("scalar normalization supports affine parameters, activation and stable variance", () => {
+  const { build, forward } = new Function(
+    ["engine.js", "cnn.js", "normalization.js"].map(read).join("\n") + ";return {build,forward}",
+  )();
+  const m = build({shape: [2], layers: [
+    { type: "layernorm", weight: [3, 2], bias: [1, -1], eps: 3, activation: "relu" },
+    { type: "rmsnorm", weight: [2, -1], eps: 1 },
+  ]});
+  const trace = forward(m, [1e10 + 1, 1e10 - 1]);
+  assert.deepEqual(trace[1], [2.5, 0]);
+  assert.equal(trace[2][0], 5 / Math.sqrt(4.125));
+  assert.equal(m.graph[1].nodes[0].incoming.length, 2);
+});
+
+test("normalization rejects invalid parameters and scopes dependencies to each row", () => {
+  const { compileCNN, inferCNN, adjacentCNN, useGraph, planFor } = attentionRuntime;
+  const weights = new Map([["weight", {shape: [3], data: new Float32Array([1,2,3])}]]);
+  const plan = planFor({weights}).plan;
+  assert.equal(plan.layers[0].type, "choose_norm");
+  plan.layers[0].type = "rmsnorm";
+  const { graph } = compileCNN(weights, plan);
+  useGraph(graph);
+  const indices = [];
+  adjacentCNN(graph[1], 4, true, (_, k) => indices.push(k));
+  assert.deepEqual(indices, [3,4,5]);
+  const out = inferCNN(graph, Array(12).fill(2))[1];
+  assert.ok(Math.abs(out[5] - 3) < 1e-6);
+  for (const bad of [{eps:0}, {eps:-1}, {eps:Infinity}, {bias:[0,0,0]},
+    {normalized_shape:[2,3]}, {weight:[1,2]}, {normalized_shape:[]}, {key:"missing"}])
+    assert.throws(() => compileCNN(new Map(), {shape:[4,3], layers:[{type:"rmsnorm", ...bad}]}));
 });

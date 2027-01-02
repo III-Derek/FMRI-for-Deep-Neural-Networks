@@ -7,6 +7,9 @@ import torch
 from torch import nn
 
 
+NORM_TYPES = (nn.LayerNorm, getattr(nn, "RMSNorm", None))
+
+
 def pair(x):
     if isinstance(x, str):
         raise ValueError("Use explicit numeric padding")
@@ -14,11 +17,13 @@ def pair(x):
 
 
 def convert(model, shape, name="My network", labels=None, sample=None, *, checkpoint=False):
-    """Shape excludes the batch axis. Use [features] or [channels, height, width]."""
+    """Shape excludes the batch axis. Use [D], [tokens, D] or [C, H, W]."""
+    if type(model) in NORM_TYPES:
+        model = nn.Sequential(model)
     if not isinstance(model, nn.Sequential):
         raise TypeError("Expected nn.Sequential. Arbitrary module trees may have skip connections.")
-    if len(shape) not in (1, 3) or not all(isinstance(x,int) and x>0 for x in shape):
-        raise ValueError("Expected a positive input shape [D] or [C,H,W]")
+    if len(shape) not in (1, 2, 3) or not all(isinstance(x,int) and x>0 for x in shape):
+        raise ValueError("Expected a positive input shape [D], [tokens,D] or [C,H,W]")
     layers = []
     dims = len(shape)
     for key, m in model._modules.items():
@@ -47,7 +52,11 @@ def convert(model, shape, name="My network", labels=None, sample=None, *, checkp
                 raise ValueError("Only feature-vector softmax is supported")
             layers[-1]["activation"] = type(m).__name__.lower()
             continue
-        if type(m) is nn.Linear:
+        if type(m) in NORM_TYPES:
+            item = dict(type="layernorm" if type(m) is nn.LayerNorm else "rmsnorm",
+                        normalized_shape=list(m.normalized_shape))
+            item["eps"] = m.eps if m.eps is not None else torch.finfo(torch.float32).eps
+        elif type(m) is nn.Linear:
             if dims != 1:
                 raise ValueError("Use Flatten before Linear")
             item = dict(type="dense")
@@ -67,11 +76,11 @@ def convert(model, shape, name="My network", labels=None, sample=None, *, checkp
                         stride=pair(m.stride or m.kernel_size))
         else:
             raise TypeError(f"Unsupported layer {type(m).__name__}")
-        if checkpoint and hasattr(m, "weight"):
+        if checkpoint and getattr(m, "weight", None) is not None:
             item["key"] = key
-        elif hasattr(m, "weight"):
+        elif getattr(m, "weight", None) is not None:
             item["weight"] = m.weight.detach().cpu().tolist()
-            if m.bias is not None:
+            if getattr(m, "bias", None) is not None:
                 item["bias"] = m.bias.detach().cpu().tolist()
         layers.append(item)
     if not layers:
@@ -99,18 +108,25 @@ def export_model(model, shape, path="network.json", **kwargs):
 
 def export_checkpoint(model, shape, path="network.pth", *, labels=None,
                       normalization="unit", sample=None):
-    """Save a flat Sequential CNN with its operations and optional unnormalized sample."""
-    if len(shape) != 3 or shape[0] not in (1, 3):
-        raise ValueError("Use [1,H,W] or [3,H,W]")
+    """Save a Sequential CNN or token sequence with its operations and optional sample."""
+    if type(model) in NORM_TYPES:
+        model = nn.Sequential(model)
+    if len(shape) == 1 and isinstance(model, nn.Sequential) and all(type(m) in NORM_TYPES for m in model):
+        shape = [1, shape[0]]  # one token, with a feature vector
+    sequence = len(shape) == 2
+    if not sequence and (len(shape) != 3 or shape[0] not in (1, 3)):
+        raise ValueError("Use [tokens,D], [1,H,W] or [3,H,W]")
+    if sequence and normalization != "unit":
+        raise ValueError("Image preprocessing is unavailable for token inputs")
     if normalization not in ("unit", "center", "imagenet", "mnist"):
         raise ValueError("Unknown normalization")
     if (normalization == "mnist" and shape[0] != 1 or
             normalization == "imagenet" and shape[0] != 3):
         raise ValueError("Wrong channel count for normalization")
     plan = convert(model, shape, labels=labels, sample=sample, checkpoint=True)
-    first = next((layer for layer in plan["layers"] if "key" in layer), None)
-    if not first or first["type"] != "conv2d":
-        raise ValueError("Expected a convolutional neural network")
+    if not sequence and not any(layer["type"] in ("conv2d", "layernorm", "rmsnorm")
+                                for layer in plan["layers"]):
+        raise ValueError("Expected a convolution or normalization layer")
     if sample is None:
         del plan["sample"]
     plan.update(version=1, normalization=normalization)

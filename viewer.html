@@ -163,6 +163,7 @@
         color: #4b6281;
       }
       .mode select {
+        max-width: 270px;
         padding-left: 39px;
       }
       #load {
@@ -805,6 +806,10 @@
         min-width: 46px;
         max-width: 60px;
       }
+      #cnnDialog table input.norm-eps {
+        max-width: 145px;
+        min-width: 96px;
+      }
       #cnnDialog table select {
         min-width: 82px;
         padding: 7px 3px;
@@ -896,7 +901,7 @@
       </div>
       <button
         id="load"
-        title="Load a PyTorch CNN (.pth) or network JSON"
+        title="Load a PyTorch checkpoint (.pth or .pt) or network JSON"
         aria-label="Load model"
       >
         <i data-i="load"></i><span>Load model</span>

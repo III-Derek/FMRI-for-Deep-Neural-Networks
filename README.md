@@ -2,7 +2,7 @@
 
 Follow one input through a neural network, one neuron at a time. Neuron circles show scalar activations. The circles under **Kernels** show shared convolution weights. The arrows follow the connections used by the forward pass.
 
-**[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models and an editable two-head attention example. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
+**[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models and editable examples of attention and normalization. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
 
 ## Try it
 
@@ -20,6 +20,7 @@ In **Digit CNN**, the four 3 × 3 groups under **Kernels** line up with their ou
 | Deep spiral | Two coordinates | Classify the arm of a synthetic spiral |
 | Digit CNN | 8 × 8 grayscale | Classify digits 0–9 using convolution and pooling |
 | Multi-head attention | 4 tokens × 4 features | Compare two heads with hand-set projections |
+| LayerNorm vs RMSNorm | 4 tokens × 4 features | Apply both operations independently to the same rows |
 
 The first three examples are trained demonstrations. The digit example uses the scikit-learn digits dataset. Example outputs are for visualization only.
 
@@ -30,6 +31,28 @@ White circles await their turn. Red and blue show positive and negative values s
 **Run** computes a new forward pass in JavaScript. Playback reveals the stored result at an adjustable speed. Timing illustrates dependency order. It does not measure execution latency.
 
 A dense edge represents a nonzero weight. Bias is a property of the destination neuron. A convolutional edge connects one real input location in the receptive field, with the corresponding shared kernel weight. Pooling shows every candidate in a window, including candidates that did not win a maximum. Flattening preserves channel-first order. Activations are fused with their layer. Softmax normalizes the whole output vector, with incoming arrows showing the preceding affine calculation. This is a network wiring diagram, not a gradient or attribution map.
+
+## LayerNorm and RMSNorm
+
+[Open the comparison](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/?model=normalization). The two layers take the same input. Rows 1 and 2 differ by a constant shift. Their LayerNorm outputs match because centering removes that shift. RMSNorm preserves the difference. Click a circle in either output to see the input group, its statistics, the divisor, and the scale and bias when applicable.
+
+- **LayerNorm** subtracts the group mean and divides by the square root of the population variance plus epsilon. It then applies an optional elementwise scale and bias.
+- **RMSNorm** divides the original input by the square root of the mean square plus epsilon. It accepts an optional elementwise scale.
+- Both preserve the input shape. The last dimension is the default group. For a token matrix this normalizes each row independently. For a CHW image, use `normalized_shape: [H, W]` for each channel or `[C, H, W]` for the entire image. Group dimensions must match the trailing input dimensions exactly.
+
+See [normalization-example.json](normalization-example.json) for the complete model. The operation names are `layernorm` and `rmsnorm`. Optional fields are `normalized_shape`, `eps`, `weight` and, for LayerNorm, `bias`. Positive epsilon defaults to 1e-5 for LayerNorm and the float32 machine epsilon for RMSNorm. The comparison uses 1e-5 for both. The scale defaults to one and the bias to zero.
+
+In a tensor plan use `key` for a parameter prefix such as `blocks.0.norm1`. A standalone PyTorch state dictionary with a one-dimensional scale and optional bias also works. Choose the operation when only a scale is present and set the trained epsilon if needed. To include a sample and preserve the settings automatically, export a module directly or wrap multiple layers in `nn.Sequential`.
+
+```python
+import torch
+from torch import nn
+from export_model import export_checkpoint
+
+x = torch.randn(4, 8)
+export_checkpoint(nn.LayerNorm(8), x.shape, "layernorm.pth", sample=x)
+export_checkpoint(nn.RMSNorm(8), x.shape, "rmsnorm.pth", sample=x)
+```
 
 ## Multi-head self-attention
 
@@ -125,13 +148,15 @@ export_model(model, [3], "network.json", name="My classifier",
              sample=[0.85, 0.22, 0.49], labels=["Low", "High"])
 ```
 
-The exporter handles flat sequences of supported dense, ungrouped convolution, pooling, flatten and activation modules. Dropout is inactive during evaluation. Unsupported modules raise an error. Arbitrary PyTorch graphs, attention and recurrent layers require additional operators. A weights-only checkpoint cannot specify the computation graph by itself.
+The exporter handles flat sequences of supported dense, ungrouped convolution, pooling, flatten, LayerNorm, RMSNorm and activation modules. Dropout is inactive during evaluation. Unsupported modules raise an error. Arbitrary PyTorch graphs, attention and recurrent layers require additional operators. A weights-only checkpoint cannot specify the computation graph by itself.
 
 ### JSON model limits
 
 The viewer supports one example per pass, up to 512 operations, 50,000 neurons, 500,000 nonzero connections, five million candidate kernel applications per spatial layer and files under 32 MiB. Above 20,000 connections the overview draws the neurons and shows links on hover or selection. At small scales zoom in for values or arrowheads. Very large networks can exceed these limits even when their parameter counts are small.
 
 ## Development
+
+[normalization.js](normalization.js) implements normalization in the scalar and tensor registries. [normalization-view.js](normalization-view.js) supplies the inspector and checkpoint controls.
 
 [attention.js](attention.js) registers the attention stages and runs in both the viewer and the inference worker. [attention-view.js](attention-view.js) handles matrix labels, tracing, the key inspector, and the JSON tensor adapter.
 
