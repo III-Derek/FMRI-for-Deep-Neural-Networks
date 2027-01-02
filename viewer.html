@@ -888,7 +888,7 @@
     <main id="space">
       <canvas
         id="canvas"
-        aria-label="Neural network. Drag to pan or scroll to zoom. Click a neuron to inspect its connections."
+        aria-label="Neural network. Drag to pan or scroll to zoom. Click a neuron to inspect its connections or a kernel circle to inspect its weight."
       ></canvas>
       <div id="top">
         <form id="inputs" class="inputbar">
@@ -898,7 +898,7 @@
         </form>
         <div
           class="legend"
-          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending."
+          title="Signed activation divided by the largest absolute activation across the entire network for this input. White neurons are pending. Kernel colors show signed weights scaled separately for each convolution."
         >
           <strong>Activation</strong><small>Negative</small>
           <div class="ramp"></div>
@@ -921,7 +921,7 @@
         <div class="push"></div>
         <div class="hint">
           <i data-i="drag"></i>Drag to pan &nbsp;·&nbsp; Scroll to zoom
-          &nbsp;·&nbsp; Click a neuron to inspect
+          &nbsp;·&nbsp; Click a circle to inspect
         </div>
         <div class="count" id="count"></div>
       </div>

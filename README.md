@@ -1,6 +1,6 @@
 # FMRI for Deep Neural Networks
 
-Follow one input through a neural network, one neuron at a time. Each circle represents a scalar activation. The arrows follow the connections used by the forward pass.
+Follow one input through a neural network, one neuron at a time. Neuron circles show scalar activations. The circles under **Kernels** show shared convolution weights. The arrows follow the connections used by the forward pass.
 
 **[Open the viewer in your browser](https://iii-derek.github.io/FMRI-for-Deep-Neural-Networks/)**. The page includes three trained models. Computation runs locally, and your images and checkpoints stay in the browser. For offline use, save the standalone [index.html](index.html).
 
@@ -11,6 +11,8 @@ Follow one input through a neural network, one neuron at a time. Each circle rep
 3. Scroll or pinch to zoom. Drag to pan. The fit button brings the whole graph back into view.
 4. Click a neuron to isolate its connections and inspect its signed activation, bias and incoming weights. Click empty space to clear the selection.
 5. Switch to **Deep spiral** to explore nine hidden layers, or **Digit CNN** to draw a digit or upload an image. Use a bright digit on a dark background.
+
+In **Digit CNN**, the four 3 × 3 groups under **Kernels** line up with their output maps. Red means positive and blue means negative. Weight colors use the largest absolute weight in that convolution, so they stay fixed as the input changes. Zoom in for numbers or click a circle to see its weight, filter, input channel and position (numbered from 1). Large layers preview the first 16 filter–channel pairs in storage order.
 
 | Example | Inputs | Purpose |
 | --- | --- | --- |

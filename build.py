@@ -9,7 +9,7 @@ def read(file):
     return (root/file).read_text(encoding="utf8")
 
 
-code = "\n".join(read(x+".js") for x in ["engine","checkpoint","cnn","spatial"])
+code = "\n".join(read(x+".js") for x in ["engine","checkpoint","cnn","spatial","kernels"])
 code += "\nconst examples=" + read("models.json").replace("<","\\u003c") + ";\n"
 worker = read("engine.js")+"\n"+read("cnn.js")+'''
 onmessage=({data})=>{

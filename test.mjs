@@ -139,3 +139,54 @@ print(json.dumps(results))
   });
 
 test("custom operation registration",()=>{const {build,forward,registerOperation}=new Function(read("engine.js")+";return {build,forward,registerOperation}")();registerOperation("identity_test",{build:({prev,column,link,op,act})=>column(prev.dims,op,act).nodes.forEach((v,i)=>link(prev.nodes[i],v,1)),reduce:(v,values)=>values[v.incoming[0].a.layer.index][v.j]});assert.deepEqual(forward(build({shape:[2],layers:[{type:"identity_test"}]}),[2,-3])[1],[2,-3]);});
+
+function kernelView(net) {
+  return new Function("net", `
+    let scale = 1, selected = null, hover = null;
+    ${read("kernels.js")}
+    return { kernelBank, kernelHit };
+  `)(net);
+}
+
+test("Digit CNN kernel circles line up with maps and inspect the stored weights", () => {
+  const net = build(models[2]);
+  const [input, layer] = net.graph;
+  Object.assign(input, { x: 0, width: 80 });
+  Object.assign(layer, { x: 400, width: 80 });
+  layer.nodes.forEach((v) => { v.y = (Math.floor(v.j / 36) - 1.5) * 110; });
+  const { kernelBank, kernelHit } = kernelView(net);
+  assert.equal(kernelBank(input), null);
+  const bank = kernelBank(layer);
+  assert.equal(bank.slices.length, 4);
+  for (const slice of bank.slices) {
+    assert.equal(slice.y, layer.nodes[36 * slice.n].y);
+    const weights = models[2].layers[0].weight[slice.n][0];
+    weights.forEach((row, i) => row.forEach((value, j) => {
+      const hit = kernelHit(layer, slice.x + (j - 1) * bank.pitch,
+        slice.y + (i - 1) * bank.pitch);
+      assert.deepEqual([hit.kernel.filter, hit.row, hit.col, hit.value],
+        [slice.n + 1, i, j, value]);
+    }));
+    assert.equal(kernelHit(layer, slice.x + bank.pitch / 2, slice.y), null);
+  }
+  layer.x += 200;
+  assert.equal(kernelBank(layer).x, bank.x + 100);
+});
+
+test("checkpoint kernels use the actual input channels and row-major weights", () => {
+  const layer = {
+    op: "conv2d", index: 2, parents: [0], x: 600, width: 80,
+    dims: [8, 6, 6], R: 2, S: 3, weight: Float32Array.from({length: 144}, (_, i) => i - 50),
+  };
+  const net = { cnn: true, graph: [
+    { dims: [3, 7, 8] }, { x: 200, width: 80, dims: [8, 6, 6] }, layer,
+  ] };
+  const { kernelBank, kernelHit } = kernelView(net);
+  const k = kernelBank(layer);
+  assert.equal(k.weights, layer.weight);
+  assert.equal(k.slices.length, 16);
+  const s = k.slices[4];
+  const hit = kernelHit(layer, s.x + k.pitch, s.y + k.pitch / 2);
+  assert.deepEqual([hit.kernel.filter, hit.kernel.channel, hit.row, hit.col, hit.value],
+    [2, 2, 1, 2, -21]);
+});

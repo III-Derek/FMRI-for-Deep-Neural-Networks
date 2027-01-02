@@ -16,7 +16,7 @@ function layoutCNN() {
     const gutter = spatial ? Math.max(1, Math.floor(w * 0.08)) : 0;
     const cols = nc * (across + gutter) - gutter,
       lines = Math.ceil(C / nc) * (rows + gutter) - gutter;
-    if(l.op === 'conv2d') left += 120;
+    if (l.op === "conv2d") left += 120;
     const pitch = Math.min(208 / cols, 420 / lines, spatial ? 46 : 76);
     const width = cols * pitch,
       height = lines * pitch,
@@ -149,7 +149,7 @@ function cnnHit(x, y) {
     );
     if (j < 0) return null;
     for (const existing of [selected, hover])
-      if (existing?.layer === l && existing.j === j) return existing;
+      if (!existing?.kernel && existing?.layer === l && existing.j === j) return existing;
     const v = point(l, j);
     if (l.r * scale > 4 && Math.hypot(x - v.x, y - v.y) > v.r) return null;
     v.incoming = [];
@@ -294,8 +294,8 @@ function drawCNN() {
         }
     }
   }
-  for(const l of net.graph) drawKernelBank(l);
-  if (focus) {
+  for (const l of net.graph) softenKernelLinks(l);
+  if (focus && !focus.kernel) {
     ctx.save();
     const edges = focus.incoming.concat(focus.outgoing);
     ctx.lineWidth = 1.1 / scale;
@@ -318,4 +318,5 @@ function drawCNN() {
     );
     ctx.restore();
   }
+  for (const l of net.graph) drawKernelBank(l);
 }
